@@ -18,6 +18,14 @@ namespace Revi;
 /// </summary>
 public class BrowserConfiguration
 {
+    /// <summary>
+    /// Whether this process may start a local browser. Off by default. While off,
+    /// <see cref="BrowserService.AcquirePageAsync"/> throws <see cref="BrowserDisabledException"/>, and Chromium
+    /// is never downloaded or started. <see cref="BrowserService.InitAsync"/> still loads the proxies.
+    /// This does not affect a browser reached through <see cref="ScrapingOptions.CdpEndpoint"/>.
+    /// </summary>
+    public bool Enabled { get; set; }
+
     /// <summary>Optional path to a proxy list file loaded once at startup. Null disables file loading.</summary>
     public string? ProxyListPath { get; set; }
 
@@ -39,7 +47,7 @@ public class BrowserConfiguration
     /// <summary>
     /// Optional path to a real, installed Chrome/Chromium executable. Driving a current real Chrome
     /// (rather than the bundled headless Chromium) keeps the TLS/HTTP-2 fingerprint authentic with no
-    /// manual upkeep. Null uses PuppeteerSharp's downloaded browser.
+    /// manual upkeep. When set, Chromium is not downloaded. Null uses PuppeteerSharp's downloaded browser.
     /// </summary>
     public string? ChromeExecutablePath { get; set; }
 
@@ -53,6 +61,8 @@ public class BrowserConfiguration
     public static BrowserConfiguration From(IConfiguration configuration)
     {
         BrowserConfiguration cfg = new BrowserConfiguration();
+        if (bool.TryParse(configuration["Browser:Enabled"], out bool enabled))
+            cfg.Enabled = enabled;
         cfg.ProxyListPath = configuration["Browser:ProxyListPath"];
 
         if (int.TryParse(configuration["Browser:DefaultMaxRequestsPerMinutePerIp"], out int rpm) && rpm > 0)
