@@ -49,7 +49,9 @@ public static class ReviScrapingServiceCollectionExtensions
             sp.GetRequiredService<HttpWebFetcher>(),
             sp.GetRequiredService<BrowserWebFetcher>(),
             sp.GetRequiredService<ScrapingOptions>(),
-            sp.GetService<IReviLogger<TieredWebFetcher>>()));
+            sp.GetService<IReviLogger<TieredWebFetcher>>(),
+            browserAvailable: sp.GetRequiredService<BrowserConfiguration>().Enabled
+                || !string.IsNullOrWhiteSpace(sp.GetRequiredService<ScrapingOptions>().CdpEndpoint)));
 
         return services;
     }
