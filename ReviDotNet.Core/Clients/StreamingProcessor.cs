@@ -245,7 +245,7 @@ internal class StreamingProcessor
         await _clientSemaphore.WaitAsync(cancellationToken);
         try
         {
-            await _rateLimiter.EnsureRateLimit();
+            await _rateLimiter.EnsureRateLimit(cancellationToken);
 
             // Read before the protocol transform: the Gemini payload drops "model" (Gemini takes it
             // from the URL), so reading afterwards credited every Gemini call to the provider's
@@ -253,7 +253,6 @@ internal class StreamingProcessor
             string modelName = payload.TryGetValue("model", out object? model) && model is string name && !string.IsNullOrWhiteSpace(name)
                 ? name
                 : _config.DefaultModel;
-
             // Handle protocol-specific payload transformation
             if (_config.Protocol == Protocol.Gemini)
             {
@@ -267,10 +266,10 @@ internal class StreamingProcessor
             }
 
             string body = JsonConvert.SerializeObject(payload);
-            int chunkCount = 0;
-            await foreach (string chunk in MakeStreamingRequestAsync(endpoint, body, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds, modelName))
+            int defaultInactivity = _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
+            int effectiveInactivity = inactivityTimeoutSeconds ?? defaultInactivity;
+            await foreach (string chunk in MakeStreamingRequestAsync(endpoint, body, cancellationToken, effectiveInactivity, modelName))
             {
-                chunkCount++;
                 yield return chunk;
             }
         }
@@ -323,58 +322,71 @@ internal class StreamingProcessor
         string? modelName = null)
     {
         modelName ??= _config.DefaultModel;
-        //Util.Log($"[DEBUG] EstablishStreamingConnection started");
         int retryAttempt = 0;
-        HttpResponseMessage? response = null;
+        TimeSpan inactivity = TimeSpan.FromSeconds(Math.Max(1, inactivityTimeoutSeconds));
+        string uri = Util.RedactSecrets((_httpClient.BaseAddress?.ToString() ?? string.Empty) + endpoint);
 
         while (retryAttempt <= _config.RetryAttemptLimit)
         {
+            HttpResponseMessage? response = null;
+            bool transferredOwnership = false;
             try
             {
-                //Util.Log($"[DEBUG] Connection attempt #{retryAttempt + 1}");
-                response?.Dispose(); // Dispose previous attempt if any
-                
-                //Util.Log($"[DEBUG] Sending HTTP request to: {endpoint}");
-                HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                using HttpRequestMessage request = new(HttpMethod.Post, endpoint)
                 {
                     Content = new StringContent(body, Encoding.UTF8, "application/json")
                 };
                 // Ensure we negotiate for SSE
                 request.Headers.Accept.Clear();
                 request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
-                // ... existing code ...
-                // Wait for response headers with inactivity watchdog
-                TimeSpan inactivity = TimeSpan.FromSeconds(Math.Max(1, inactivityTimeoutSeconds));
-                using CancellationTokenSource sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task<HttpResponseMessage> sendTask = _httpClient.SendAsync(
-                    request,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    sendCts.Token);
-                Task delayTask = Task.Delay(inactivity, cancellationToken);
-                Task completed = await Task.WhenAny(sendTask, delayTask);
-                if (completed == delayTask)
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                        throw new OperationCanceledException(cancellationToken);
-                    sendCts.Cancel();
-                    // Redact defensively before logging: the Gemini key now travels in a header rather
-                    // than the URL, but any secret-bearing query parameter must never reach a log sink.
-                    string uri = Util.RedactSecrets((_httpClient.BaseAddress?.ToString() ?? string.Empty) + endpoint);
-                    throw new TimeoutException($"[{retryAttempt + 1}/{_config.RetryAttemptLimit}] Did not receive streaming response headers from '{uri}' within {inactivity.TotalSeconds}s.");
-                }
-                response = await sendTask;
 
-                //Util.Log($"[DEBUG] HTTP response received - Status: {response.StatusCode} ({response.ReasonPhrase})");
+                // Wait for response headers with a scoped linked CTS so timers are disposed immediately
+                using (CancellationTokenSource sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    sendCts.CancelAfter(inactivity);
+                    Task<HttpResponseMessage> sendTask = _httpClient.SendAsync(
+                        request,
+                        HttpCompletionOption.ResponseHeadersRead,
+                        sendCts.Token);
+                    try
+                    {
+                        response = await sendTask.WaitAsync(sendCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _ = sendTask.ContinueWith(
+                            static t => t.Result.Dispose(),
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnRanToCompletion,
+                            TaskScheduler.Default);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw new TimeoutException($"[{retryAttempt + 1}/{_config.RetryAttemptLimit}] Did not receive streaming response headers from '{uri}' within {inactivity.TotalSeconds}s.");
+                    }
+                }
                 
                 if (response.IsSuccessStatusCode)
                 {
-                    //Util.Log($"[DEBUG] Connection established successfully");
                     InferenceProviderMonitor.ReportSuccess(_config.ProviderName, modelName, streaming: true);
+                    transferredOwnership = true;
                     return response;
                 }
 
-                // Handle non-success status codes
-                string responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
+                // Handle non-success status codes (bounded body read so a stalled error body cannot hang forever)
+                string responseContent;
+                using (CancellationTokenSource errorBodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    errorBodyCts.CancelAfter(inactivity);
+                    try
+                    {
+                        responseContent = await response.Content.ReadAsStringAsync(errorBodyCts.Token).WaitAsync(errorBodyCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw new TimeoutException($"[{retryAttempt + 1}/{_config.RetryAttemptLimit}] Timed out reading streaming error body from '{uri}' within {inactivity.TotalSeconds}s.");
+                    }
+                }
+
                 // Classify before deciding to retry. This loop used to retry EVERY non-success
                 // status, so an account with no credits (HTTP 429, code credit_balance_exhausted)
                 // cost five attempts and about 155 seconds per call and could never succeed
@@ -390,42 +402,56 @@ internal class StreamingProcessor
                                          $" - Classified: {failure}\n" +
                                          $" - Message: '{responseContent}'\n";
 
-                    //Util.Log($"[DEBUG] Max retries exceeded, throwing exception");
                     Util.Log(errorMessage);
-                    await Util.DumpLog(errorMessage, "ic-streaming-api-failure");
+                    if (Util.IsDumpEnabled)
+                        await Util.DumpLog(errorMessage, "ic-streaming-api-failure");
                     InferenceProviderMonitor.ReportFailure(_config.ProviderName, modelName, failure, streaming: true);
                     throw new InferenceProviderException(_config.ProviderName, failure, errorMessage);
                 }
 
                 // Calculate delay for retry, honouring the provider's own Retry-After when it sent one.
                 double delaySeconds = RetryDelaySeconds(retryAttempt, response);
-                //Util.Log($"[DEBUG] Retrying in {delaySeconds} seconds...");
                 await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
                 retryAttempt++;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (InferenceProviderException)
             {
-                // Already classified as hopeless: the catch below would otherwise swallow it and
-                // retry the very failure this method just refused.
-                response?.Dispose();
+                // Already classified as hopeless: do not retry.
                 throw;
             }
-            catch (Exception) when (retryAttempt < _config.RetryAttemptLimit)
+            catch (Exception ex) when (ex is HttpRequestException || ex is TimeoutException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
-                //Util.Log($"[DEBUG] Exception during connection attempt: {ex.Message}");
-                response?.Dispose();
-                
-                double delaySeconds = _config.RetryInitialDelaySeconds * Math.Pow(2, retryAttempt);
-                //Util.Log($"[DEBUG] Retrying after exception in {delaySeconds} seconds...");
+                Exception effectiveEx = ex is OperationCanceledException
+                    ? new TimeoutException($"[{retryAttempt + 1}/{_config.RetryAttemptLimit}] Streaming request to '{uri}' timed out.", ex)
+                    : ex;
+
+                if (retryAttempt >= _config.RetryAttemptLimit)
+                {
+                    InferenceProviderMonitor.ReportFailure(
+                        _config.ProviderName,
+                        modelName,
+                        new InferenceFailure(InferenceFailureKind.Transient, 0, effectiveEx.GetType().Name, effectiveEx.Message),
+                        streaming: true);
+                    if (ReferenceEquals(effectiveEx, ex))
+                        throw;
+                    throw effectiveEx;
+                }
+
+                double delaySeconds = InferenceHttpClient.ApplyJitter(_config.RetryInitialDelaySeconds * Math.Pow(2, retryAttempt));
                 await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
                 retryAttempt++;
-                
-                if (retryAttempt > _config.RetryAttemptLimit)
-                    throw;
+            }
+            finally
+            {
+                if (!transferredOwnership)
+                    response?.Dispose();
             }
         }
 
-        response?.Dispose();
         Util.Log($"EstablishStreamingConnection: Failed to establish connection after all retries");
         throw new Exception("Failed to establish streaming connection after all retries");
     }
@@ -440,7 +466,7 @@ internal class StreamingProcessor
     /// <returns>The delay in seconds.</returns>
     private double RetryDelaySeconds(int attempt, HttpResponseMessage response)
     {
-        double backoff = _config.RetryInitialDelaySeconds * Math.Pow(2, attempt);
+        double backoff = InferenceHttpClient.ApplyJitter(_config.RetryInitialDelaySeconds * Math.Pow(2, attempt));
         System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
         double? advised = retryAfter?.Delta?.TotalSeconds
             ?? (retryAfter?.Date is { } date ? (date - DateTimeOffset.UtcNow).TotalSeconds : null);
@@ -463,43 +489,41 @@ internal class StreamingProcessor
         int inactivityTimeoutSeconds,
         string modelName)
     {
-        //Util.Log($"[DEBUG] ProcessStreamingResponse started");
         using Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using StreamReader reader = new StreamReader(stream);
         
-        //Util.Log($"[DEBUG] Stream reader created, starting to read lines...");
         string? line;
         int lineCount = 0;
-        TimeSpan inactivity = TimeSpan.FromSeconds(inactivityTimeoutSeconds);
+        TimeSpan inactivity = TimeSpan.FromSeconds(Math.Max(1, inactivityTimeoutSeconds));
+        // Reuse a single linked CTS across SSE lines and disarm it in finally so we never leak
+        // one un-cancelled Task.Delay timer per SSE line.
+        using CancellationTokenSource lineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            lineCts.CancelAfter(inactivity);
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                Task<string?> readTask = reader.ReadLineAsync(cancellationToken).AsTask();
-                Task delayTask = Task.Delay(inactivity, cancellationToken);
-                Task completed = await Task.WhenAny(readTask, delayTask);
-                if (completed == delayTask)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    string uri = response.RequestMessage?.RequestUri?.ToString() ?? "(unknown)";
-                    throw new TimeoutException($"No streaming data received from '{Util.RedactSecrets(uri)}' for {inactivity.TotalSeconds} seconds.");
-                }
-
-                line = await readTask;
+                ValueTask<string?> readTask = reader.ReadLineAsync(lineCts.Token);
+                line = readTask.IsCompletedSuccessfully
+                    ? readTask.Result
+                    : await readTask.AsTask().WaitAsync(lineCts.Token);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // A cancelled read is a cancelled stream. It propagates, so a consumer can tell
-                // "the caller stopped this" from "the model had nothing more to say"; the tracker
-                // upstream records it as cancelled, not as an error.
+                // A cancelled read is a cancelled stream. Throw with the caller's token so
+                // MoveNextSafely and callers see a cancellation tied to their token.
+                cancellationToken.ThrowIfCancellationRequested();
                 throw;
             }
-            catch (System.Net.Http.HttpIOException)
+            catch (OperationCanceledException)
             {
-                // A dropped connection ends the stream; what was received still counts.
-                yield break;
+                string uri = response.RequestMessage?.RequestUri?.ToString() ?? "(unknown)";
+                throw new TimeoutException($"No streaming data received from '{Util.RedactSecrets(uri)}' for {inactivity.TotalSeconds} seconds.");
+            }
+            finally
+            {
+                lineCts.CancelAfter(Timeout.Infinite);
             }
 
             if (line is null)
@@ -512,26 +536,24 @@ internal class StreamingProcessor
             // Skip keep-alives or empty event lines (valid in SSE)
             if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith(":"))
             {
-                // keep-alive/comment, ignore
                 continue;
             }
 
-            // Explicitly handle OpenAI end-of-stream sentinel (allow incidental whitespace)
-            if (trimmed.StartsWith("data: [DONE]"))
+            // Handle Server-Sent Events data lines (per WHATWG SSE spec: "data:" with optional single space)
+            if (TryExtractSseData(trimmed, out string payload))
             {
-                //Util.Log($"[DEBUG] Received [DONE] sentinel, ending stream");
-                yield break;
-            }
+                // Explicitly handle OpenAI end-of-stream sentinel (both "data: [DONE]" and "data:[DONE]")
+                if (string.Equals(payload.Trim(), "[DONE]", StringComparison.OrdinalIgnoreCase))
+                {
+                    yield break;
+                }
 
-            // Handle Server-Sent Events format
-            if (trimmed.StartsWith("data: "))
-            {
                 // A provider that accepted the request can still fail it mid-stream — an
                 // overloaded backend, a quota that ran out between the connection and the first
                 // token — and reports that as an error object on a data line rather than a status.
                 // Without this, such a line was parsed as a chunk with no text and silently dropped,
                 // so the stream ended empty and the outcome never reached the provider monitor.
-                if (TryReadStreamError(trimmed[6..], out string errorBody))
+                if (TryReadStreamError(payload, out string errorBody))
                 {
                     InferenceFailure failure = InferenceErrorClassifier.Classify(response.StatusCode, errorBody);
                     InferenceProviderMonitor.ReportFailure(_config.ProviderName, modelName, failure, streaming: true);
@@ -543,24 +565,28 @@ internal class StreamingProcessor
                         $"The provider reported an error inside the stream: {failure}");
                 }
 
-                //Util.Log($"[DEBUG] Processing SSE data line");
-                string chunk = ProcessStreamingChunk(trimmed);
+                string chunk = ProcessStreamingChunk(payload);
                 if (!string.IsNullOrEmpty(chunk))
                 {
-                    //Util.Log($"[DEBUG] Extracted chunk with length: {chunk.Length}");
                     yield return chunk;
                 }
-                else
-                {
-                    //Util.Log($"[DEBUG] No chunk extracted from data line");
-                }
-            }
-            else
-            {
-                //Util.Log($"[DEBUG] Skipping non-data line: {line}");
             }
         }
-        //Util.Log($"[DEBUG] Stream reading completed, total lines read: {lineCount}");
+    }
+
+    /// <summary>
+    /// Extracts the payload from an SSE <c>data:</c> line, stripping at most one optional leading space
+    /// per the Server-Sent Events specification (accepts both <c>data: {...}</c> and <c>data:{...}</c>).
+    /// </summary>
+    private static bool TryExtractSseData(string trimmed, out string payload)
+    {
+        if (trimmed.StartsWith("data:", StringComparison.Ordinal))
+        {
+            payload = trimmed.Length > 5 && trimmed[5] == ' ' ? trimmed[6..] : trimmed[5..];
+            return true;
+        }
+        payload = string.Empty;
+        return false;
     }
 
     /// <summary>
@@ -611,8 +637,8 @@ internal class StreamingProcessor
 
         try
         {
-            // Remove "data: " prefix if present
-            string jsonString = data.StartsWith("data: ") ? data.Substring(6) : data;
+            // Remove optional "data:" prefix (with optional single leading space) if caller passed raw line
+            string jsonString = TryExtractSseData(data, out string stripped) ? stripped : data;
             jsonString = jsonString.Trim();
 
             // Guard for sentinel or empty payloads arriving here
@@ -629,15 +655,13 @@ internal class StreamingProcessor
                 return string.Empty;
             }
 
-            // Handle Gemini streaming response format
+            // Handle Gemini streaming response format (including multi-part responses and thought filtering)
             if (_config.Protocol == Protocol.Gemini)
             {
-                //Util.Log($"[DEBUG] Processing Gemini format");
                 if (jsonData.TryGetValue("candidates", out var candidatesObj) && 
                     candidatesObj is Newtonsoft.Json.Linq.JArray candidates &&
                     candidates.Count > 0)
                 {
-                    //Util.Log($"[DEBUG] Found candidates array with {candidates.Count} items");
                     var firstCandidate = candidates[0] as Newtonsoft.Json.Linq.JObject;
                     if (firstCandidate != null &&
                         firstCandidate.TryGetValue("content", out var contentToken) &&
@@ -646,28 +670,20 @@ internal class StreamingProcessor
                         partsToken is Newtonsoft.Json.Linq.JArray parts &&
                         parts.Count > 0)
                     {
-                        //Util.Log($"[DEBUG] Found content parts with {parts.Count} items");
-                        var firstPart = parts[0] as Newtonsoft.Json.Linq.JObject;
-                        if (firstPart != null &&
-                            firstPart.TryGetValue("text", out var textToken))
+                        StringBuilder textBuilder = new();
+                        foreach (Newtonsoft.Json.Linq.JToken partToken in parts)
                         {
-                            var text = textToken?.ToString() ?? string.Empty;
-                            //Util.Log($"[DEBUG] Extracted Gemini text: '{text}'");
-                            return text;
+                            if (partToken is not Newtonsoft.Json.Linq.JObject partObj)
+                                continue;
+                            if (partObj.TryGetValue("thought", out var thoughtToken) &&
+                                thoughtToken.Type == Newtonsoft.Json.Linq.JTokenType.Boolean &&
+                                (bool)thoughtToken)
+                                continue;
+                            if (partObj.TryGetValue("text", out var textToken) && textToken != null)
+                                textBuilder.Append(textToken.ToString());
                         }
-                        else
-                        {
-                            //Util.Log($"[DEBUG] No 'text' property found in first part");
-                        }
+                        return textBuilder.ToString();
                     }
-                    else
-                    {
-                        //Util.Log($"[DEBUG] No content/parts structure found in first candidate");
-                    }
-                }
-                else
-                {
-                    //Util.Log($"[DEBUG] No candidates array found or empty");
                 }
             }
             else if (_config.Protocol == Protocol.Claude)

@@ -26,6 +26,7 @@ public class ProviderProfile : IDisposable
     public bool? Enabled { get; set; }
     
     public InferClient? InferenceClient;
+    private InferClient? _ownedInferenceClient;
 
     /// <summary>
     /// Optional host hook: supplies the <see cref="HttpClient"/> a profile's <see cref="InferenceClient"/> sends
@@ -47,18 +48,79 @@ public class ProviderProfile : IDisposable
     /// </para>
     /// </summary>
     public static Func<ProviderProfile, HttpClient?>? InferenceHttpClientFactory { get; set; }
-    public EmbedClient? EmbeddingClient;
+
+    private EmbedClient? _embeddingClient;
+    private EmbedClient? _ownedEmbeddingClient;
+    private Func<EmbedClient>? _embeddingClientFactory;
+    private readonly object _embeddingClientLock = new();
+
+    /// <summary>
+    /// Embedding client for this provider. Lazily instantiated on first access after <see cref="Init"/>
+    /// so inference-only providers do not allocate idle <see cref="HttpClient"/> / <see cref="SemaphoreSlim"/> instances.
+    /// </summary>
+    public EmbedClient? EmbeddingClient
+    {
+        get
+        {
+            EmbedClient? existing = Volatile.Read(ref _embeddingClient);
+            if (existing is not null)
+                return existing;
+
+            Func<EmbedClient>? factory = Volatile.Read(ref _embeddingClientFactory);
+            if (factory is null)
+                return null;
+
+            lock (_embeddingClientLock)
+            {
+                if (_embeddingClient is null && _embeddingClientFactory is not null)
+                {
+                    _embeddingClient = _embeddingClientFactory();
+                    _ownedEmbeddingClient = _embeddingClient;
+                }
+                return _embeddingClient;
+            }
+        }
+        set
+        {
+            lock (_embeddingClientLock)
+            {
+                _embeddingClientFactory = null;
+                _embeddingClient = value;
+            }
+        }
+    }
+
+    /// <summary>Whether the lazy <see cref="EmbeddingClient"/> has actually been created (for diagnostics/tests).</summary>
+    internal bool IsEmbeddingClientCreated => Volatile.Read(ref _embeddingClient) is not null;
 
     /// <summary>Decision capability, independent of inference and embedding clients.</summary>
     public IDecisionModelClient? DecisionClient { get; set; }
     private SystemOneClient? _ownedDecisionClient;
 
-    /// <summary>Releases only decision transports created by this profile; injected clients belong to their host.</summary>
+    /// <summary>Releases inference, embedding (if instantiated), and decision transports owned by this profile.</summary>
     public void Dispose()
     {
         _ownedDecisionClient?.Dispose();
         if (ReferenceEquals(DecisionClient, _ownedDecisionClient)) DecisionClient = null;
         _ownedDecisionClient = null;
+
+        InferClient? inference = InferenceClient;
+        _ownedInferenceClient?.Dispose();
+        if (inference is not null && !ReferenceEquals(inference, _ownedInferenceClient))
+            inference.Dispose();
+        InferenceClient = null;
+        _ownedInferenceClient = null;
+
+        lock (_embeddingClientLock)
+        {
+            _embeddingClientFactory = null;
+            EmbedClient? embed = _embeddingClient;
+            _ownedEmbeddingClient?.Dispose();
+            if (embed is not null && !ReferenceEquals(embed, _ownedEmbeddingClient))
+                embed.Dispose();
+            _embeddingClient = null;
+            _ownedEmbeddingClient = null;
+        }
     }
 
     /// <summary>Environment variable to read when api-key is environment; defaults to PROVAPIKEY__NAME.</summary>
@@ -235,8 +297,8 @@ public class ProviderProfile : IDisposable
         InitDecisionClient();
         if (Protocol == global::Revi.Protocol.SystemOne)
         {
+            DisposeOwnedInferenceAndEmbeddingClients();
             InferenceClient = null;
-            EmbeddingClient = null;
             return;
         }
 
@@ -276,8 +338,11 @@ public class ProviderProfile : IDisposable
             }
         }
         
+        // Release any previously owned clients before rebuilding so re-Init() never leaks them.
+        DisposeOwnedInferenceAndEmbeddingClients();
+
         //Util.Log($"API Key: {APIKey}");
-        InferenceClient = new InferClient(
+        _ownedInferenceClient = new InferClient(
             apiUrl: APIURL,
             apiKey: APIKey ?? "",
             protocol: Protocol ?? global::Revi.Protocol.vLLM,
@@ -298,18 +363,61 @@ public class ProviderProfile : IDisposable
             httpClientOverride: InferenceHttpClientFactory?.Invoke(this),
             providerName: Name ?? string.Empty,
             routingPolicy: BuildRoutingPolicy());
-        
-        // Initialize EmbedClient for embeddings
-        EmbeddingClient = new EmbedClient(
-            apiUrl: APIURL,
-            apiKey: APIKey ?? "",
-            protocol: Protocol ?? global::Revi.Protocol.OpenAI,
-            defaultModel: DefaultModel ?? "text-embedding-ada-002",
-            timeoutSeconds: TimeoutSeconds ?? 100,
-            delayBetweenRequestsMs: DelayBetweenRequestsMs ?? 0,
-            retryAttemptLimit: RetryAttemptLimit ?? 5,
-            retryInitialDelaySeconds: RetryInitialDelaySeconds ?? 5,
-            simultaneousRequests: SimultaneousRequests ?? 10);
+        InferenceClient = _ownedInferenceClient;
+
+        // Defer EmbedClient construction until EmbeddingClient is actually accessed so providers
+        // that never embed do not allocate idle HttpClient / SemaphoreSlim resources.
+        string embedApiUrl = APIURL;
+        string embedApiKey = APIKey ?? "";
+        Protocol embedProtocol = Protocol ?? global::Revi.Protocol.OpenAI;
+        string embedDefaultModel = DefaultModel ?? "text-embedding-ada-002";
+        int embedTimeoutSeconds = TimeoutSeconds ?? 100;
+        int embedDelayMs = DelayBetweenRequestsMs ?? 0;
+        int embedRetryLimit = RetryAttemptLimit ?? 5;
+        int embedRetryDelay = RetryInitialDelaySeconds ?? 5;
+        int embedSimultaneous = SimultaneousRequests ?? 10;
+
+        lock (_embeddingClientLock)
+        {
+            _embeddingClient = null;
+            _embeddingClientFactory = () => new EmbedClient(
+                apiUrl: embedApiUrl,
+                apiKey: embedApiKey,
+                protocol: embedProtocol,
+                defaultModel: embedDefaultModel,
+                timeoutSeconds: embedTimeoutSeconds,
+                delayBetweenRequestsMs: embedDelayMs,
+                retryAttemptLimit: embedRetryLimit,
+                retryInitialDelaySeconds: embedRetryDelay,
+                simultaneousRequests: embedSimultaneous);
+        }
+    }
+
+    private void DisposeOwnedInferenceAndEmbeddingClients()
+    {
+        if (_ownedInferenceClient is not null)
+        {
+            _ownedInferenceClient.Dispose();
+            if (ReferenceEquals(InferenceClient, _ownedInferenceClient))
+                InferenceClient = null;
+            _ownedInferenceClient = null;
+        }
+
+        lock (_embeddingClientLock)
+        {
+            _embeddingClientFactory = null;
+            if (_ownedEmbeddingClient is not null)
+            {
+                _ownedEmbeddingClient.Dispose();
+                if (ReferenceEquals(_embeddingClient, _ownedEmbeddingClient))
+                    _embeddingClient = null;
+                _ownedEmbeddingClient = null;
+            }
+            else
+            {
+                _embeddingClient = null;
+            }
+        }
     }
 
     /// <summary>

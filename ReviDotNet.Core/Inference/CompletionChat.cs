@@ -195,7 +195,7 @@ public static class CompletionChat
 				if (system.Contains(placeholder, StringComparison.OrdinalIgnoreCase))
 				{
 					matched.Add(input.Identifier);
-					system = Regex.Replace(system, Regex.Escape(placeholder), input.Text, RegexOptions.IgnoreCase);
+					system = system.Replace(placeholder, input.Text, StringComparison.OrdinalIgnoreCase);
 					if (systemInputType == InputType.Both)
 					{
 						listedInputs.Remove(input);
@@ -212,7 +212,7 @@ public static class CompletionChat
 				if (instruction.Contains(placeholder, StringComparison.OrdinalIgnoreCase))
 				{
 					matched.Add(input.Identifier);
-					instruction = Regex.Replace(instruction, Regex.Escape(placeholder), input.Text, RegexOptions.IgnoreCase);
+					instruction = instruction.Replace(placeholder, input.Text, StringComparison.OrdinalIgnoreCase);
 					if (instructionInputType == InputType.Both)
 					{
 						listedInputs.Remove(input);

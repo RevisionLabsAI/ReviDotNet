@@ -4,6 +4,7 @@
 //  See LICENSE.txt in the project root for full license information.
 // ===================================================================
 
+using System;
 using FluentAssertions;
 using Revi;
 using Xunit;
@@ -66,9 +67,21 @@ public class TokenBudgetGuardTests
     }
 
     [Fact]
-    public void Context_clamp_never_goes_below_one()
+    public void Context_clamp_still_allows_one_token_when_one_token_remains()
     {
-        TokenBudgetGuard.Clamp(4096, 250_000, Model(contextWindow: 200_000), "p")
-            .Should().Be(1, "an already-overflowing input clamps the output budget to the 1-token floor rather than negative");
+        TokenBudgetGuard.Clamp(4096, 199_999, Model(contextWindow: 200_000), "p")
+            .Should().Be(1, "one token of context room remains");
+    }
+
+    [Theory]
+    [InlineData(4096, 200_000)]
+    [InlineData(4096, 250_000)]
+    [InlineData(null, 200_000)]
+    [InlineData(null, 250_000)]
+    public void Input_meeting_or_exceeding_context_window_throws_even_when_requested_is_null(int? requested, int estInput)
+    {
+        Action act = () => TokenBudgetGuard.Clamp(requested, estInput, Model(contextWindow: 200_000), "p");
+        act.Should().Throw<ContextWindowExceededException>()
+            .Which.ContextWindow.Should().Be(200_000);
     }
 }

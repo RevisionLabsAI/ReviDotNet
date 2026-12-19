@@ -166,7 +166,7 @@ public sealed class InferService(
 
         ModelProfile foundModel = FindModel(prompt, modelProfile, modelName);
 
-        if (await FilterCheck(prompt, inputs))
+        if (await FilterCheck(prompt, inputs, cancellationToken))
             throw new SecurityException("FilterCheck failed!");
 
         // Model-level [[override-settings]] completion-type overrides the prompt's value when set.
@@ -342,6 +342,10 @@ public sealed class InferService(
                 { Converters = new List<JsonConverter> { new StringEnumConverter() } };
             newObject = JsonConvert.DeserializeObject<T>(extractedJson, settings);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception e)
         {
             if (string.IsNullOrEmpty(extractedJson))
@@ -361,8 +365,11 @@ public sealed class InferService(
             }
 
             Util.Log($"WARNING: Caught faulty JSON output:\n'''{extractedJson}\n'''");
-            string dump = $"Faulty JSON!\nPrompt: {prompt.Name}\nFull Prompt: {result?.FullPrompt}\nOutput: {result?.Selected}";
-            await Util.DumpLog(dump, "faultyjson");
+            if (Util.IsDumpEnabled)
+            {
+                string dump = $"Faulty JSON!\nPrompt: {prompt.Name}\nFull Prompt: {result?.FullPrompt}\nOutput: {result?.Selected}";
+                await Util.DumpLog(dump, "faultyjson");
+            }
 
             // Remediation is best-effort: resolve the json-fixer prompt null-safely so its absence
             // skips repair instead of throwing. A default json-fixer ships embedded with ReviDotNet.Core.
@@ -453,6 +460,10 @@ public sealed class InferService(
             string? output = await ToString(promptName, inputs, modelProfile, modelName, token);
             if (output is not null)
                 newObject = JObject.Parse(output);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {
@@ -552,6 +563,10 @@ public sealed class InferService(
                     return parsedValue;
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception e)
         {
             Util.Log($"Enum remediation attempt failed: {e.Message}");
@@ -633,7 +648,7 @@ public sealed class InferService(
         Prompt prompt = FindPrompt(promptName);
         try
         {
-            CompletionResult? completion = await Completion(prompt, inputs, modelProfile, modelName);
+            CompletionResult? completion = await Completion(prompt, inputs, modelProfile, modelName, token: token);
 
             if (completion is null)
                 throw new Exception("InferService.ToStringList(): Null completion!");
@@ -644,6 +659,10 @@ public sealed class InferService(
             return completion.Selected.Split('\n', StringSplitOptions.RemoveEmptyEntries)
                 .Select(line => line.Trim())
                 .ToList();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception)
         {
@@ -930,13 +949,15 @@ public sealed class InferService(
             GetGuidance(prompt, model, outputType, out GuidanceType? guidanceType, out string? guidanceString);
             int? inactivityTimeoutSeconds = GetEffectiveInactivityTimeoutSeconds(prompt, model);
 
+            string? geminiSafetyThreshold = model.GeminiSafetyThreshold ?? prompt.GeminiSafetyThreshold;
+
             switch (promptObject)
             {
                 case string promptString:
                 {
                     totalLength = promptString.Length;
                     int estInputTokens = Util.EstTokenCountFromCharCount(totalLength);
-                    if (estInputTokens > model.ContextWindow)
+                    if (model.ContextWindow > 0 && estInputTokens >= model.ContextWindow)
                         throw new Exception("Too many tokens!");
 
                     response = await model.Provider.InferenceClient.GenerateAsync(
@@ -956,6 +977,7 @@ public sealed class InferService(
                         guidanceType: guidanceType,
                         guidanceString: guidanceString,
                         useSearchGrounding: (bool?)SelectParam(model.UseSearchGrounding, prompt.UseSearchGrounding),
+                        geminiSafetyThreshold: geminiSafetyThreshold,
                         thinking: ComputeThinking(prompt, model),
                         cancellationToken: token,
                         inactivityTimeoutSeconds: inactivityTimeoutSeconds);
@@ -966,7 +988,7 @@ public sealed class InferService(
                 {
                     totalLength = messages.Sum(msg => msg.Role.Length + msg.Content.Length);
                     int estInputTokens = Util.EstTokenCountFromCharCount(totalLength);
-                    if (estInputTokens > model.ContextWindow)
+                    if (model.ContextWindow > 0 && estInputTokens >= model.ContextWindow)
                         throw new Exception("Too many tokens!");
 
                     response = await model.Provider.InferenceClient.GenerateAsync(
@@ -986,6 +1008,7 @@ public sealed class InferService(
                         guidanceType: guidanceType,
                         guidanceString: guidanceString,
                         useSearchGrounding: (bool?)SelectParam(model.UseSearchGrounding, prompt.UseSearchGrounding),
+                        geminiSafetyThreshold: geminiSafetyThreshold,
                         thinking: ComputeThinking(prompt, model),
                         cancellationToken: token,
                         inactivityTimeoutSeconds: inactivityTimeoutSeconds);
@@ -1002,6 +1025,32 @@ public sealed class InferService(
                 Util.Log($"RepetitionDetector: prompt '{prompt.Name}' on model '{model.Name}' produced a degenerate loop — {loopEvidence}");
                 response.FinishReason = "repetition";
             }
+
+            // Emit the metadata-only LLM response trace event (matching AgentRunner's exact shape) so
+            // ambient usage observers (e.g. WonderBase's ModelUsageObservation) meter direct InferService calls too.
+            if (response is not null && (response.InputTokens is > 0 || response.OutputTokens is > 0))
+            {
+                IReviLogger? usageLogger = logger;
+                if (usageLogger is null)
+                    ReviServiceLocator.TryGetLogger(out usageLogger);
+
+                usageLogger?.LogDebug(
+                    message: $"LLM response (prompt: '{prompt.Name}', model: '{model.Name}')",
+                    identifier: AgentReviLogger.Step.LlmResponse,
+                    tags: "infer-service llm-response",
+                    object2: new
+                    {
+                        inputTokens = response.InputTokens,
+                        outputTokens = response.OutputTokens,
+                        model = response.Model ?? model.ModelString,
+                        finishReason = response.FinishReason
+                    },
+                    object2Name: "meta");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {
@@ -1011,8 +1060,11 @@ public sealed class InferService(
             providerFailure = FindProviderFailure(e);
         }
 
-        string dump = $"CallInference:\n\nMessages:\n{prompt}\n\nOutput:\n";
-        await Util.DumpLog(dump, "inference");
+        if (Util.IsDumpEnabled)
+        {
+            string dump = $"CallInference:\n\nMessages:\n{prompt}\n\nOutput:\n";
+            await Util.DumpLog(dump, "inference");
+        }
 
         return new InferenceAttempt(response, providerFailure);
     }
@@ -1035,6 +1087,8 @@ public sealed class InferService(
         GetGuidance(prompt, model, outputType, out GuidanceType? guidanceType, out string? guidanceString);
         int? inactivityTimeoutSeconds = GetEffectiveInactivityTimeoutSeconds(prompt, model);
 
+        string? geminiSafetyThreshold = model.GeminiSafetyThreshold ?? prompt.GeminiSafetyThreshold;
+
         try
         {
             switch (promptObject)
@@ -1043,7 +1097,7 @@ public sealed class InferService(
                 {
                     totalLength = promptString.Length;
                     int estInputTokens = Util.EstTokenCountFromCharCount(totalLength);
-                    if (estInputTokens > model.ContextWindow)
+                    if (model.ContextWindow > 0 && estInputTokens >= model.ContextWindow)
                         throw new Exception("Too many tokens!");
 
                     streamResult = model.Provider.InferenceClient.GenerateStreamAsync(
@@ -1063,6 +1117,7 @@ public sealed class InferService(
                         guidanceType: guidanceType,
                         guidanceString: guidanceString,
                         useSearchGrounding: (bool?)SelectParam(model.UseSearchGrounding, prompt.UseSearchGrounding),
+                        geminiSafetyThreshold: geminiSafetyThreshold,
                         thinking: ComputeThinking(prompt, model),
                         cancellationToken: token,
                         inactivityTimeoutSeconds: inactivityTimeoutSeconds);
@@ -1073,7 +1128,7 @@ public sealed class InferService(
                 {
                     totalLength = messages.Sum(msg => msg.Role.Length + msg.Content.Length);
                     int estInputTokens = Util.EstTokenCountFromCharCount(totalLength);
-                    if (estInputTokens > model.ContextWindow)
+                    if (model.ContextWindow > 0 && estInputTokens >= model.ContextWindow)
                         throw new Exception("Too many tokens!");
 
                     streamResult = model.Provider.InferenceClient.GenerateStreamAsync(
@@ -1093,6 +1148,7 @@ public sealed class InferService(
                         guidanceType: guidanceType,
                         guidanceString: guidanceString,
                         useSearchGrounding: (bool?)SelectParam(model.UseSearchGrounding, prompt.UseSearchGrounding),
+                        geminiSafetyThreshold: geminiSafetyThreshold,
                         thinking: ComputeThinking(prompt, model),
                         cancellationToken: token,
                         inactivityTimeoutSeconds: inactivityTimeoutSeconds);
@@ -1111,12 +1167,12 @@ public sealed class InferService(
 
         bool hasYieldedAnyChunks = false;
 
-        // Loop-detection circuit breaker (streaming): watch the accumulating tail and STOP CONSUMING when a
-        // degenerate repetition loop forms. Breaking out disposes the stream enumerator, which cancels the
-        // provider request — unlike the post-hoc non-streaming classification, this actually stops paying
-        // for further looped tokens. Checked every ~256 new chars so per-chunk overhead stays negligible.
-        System.Text.StringBuilder? loopBuffer = model.LoopDetection is null ? null : new System.Text.StringBuilder();
-        int loopCheckedLength = 0;
+        // Loop-detection circuit breaker (streaming): watch a bounded trailing window (2 * MaxWindow)
+        // and STOP CONSUMING when a degenerate repetition loop forms, keeping per-chunk CPU and memory O(1).
+        const int maxLoopTailChars = 2 * RepetitionDetector.MaxWindow;
+        const int trimTriggerChars = 4 * RepetitionDetector.MaxWindow;
+        StringBuilder? loopBuffer = model.LoopDetection is null ? null : new StringBuilder();
+        int charsSinceLoopCheck = 0;
 
         await foreach (string chunk in streamResult.Stream.WithCancellation(token))
         {
@@ -1127,11 +1183,17 @@ public sealed class InferService(
                 continue;
 
             loopBuffer.Append(chunk);
-            if (loopBuffer.Length - loopCheckedLength < 256)
+            charsSinceLoopCheck += chunk.Length;
+            if (charsSinceLoopCheck < 256)
                 continue;
 
-            loopCheckedLength = loopBuffer.Length;
-            if (RepetitionDetector.TryDetect(loopBuffer.ToString(), model.LoopDetection, out string loopEvidence))
+            charsSinceLoopCheck = 0;
+            if (loopBuffer.Length > trimTriggerChars)
+                loopBuffer.Remove(0, loopBuffer.Length - maxLoopTailChars);
+
+            int tailStart = Math.Max(0, loopBuffer.Length - maxLoopTailChars);
+            string tail = loopBuffer.ToString(tailStart, loopBuffer.Length - tailStart);
+            if (RepetitionDetector.TryDetect(tail, model.LoopDetection, out string loopEvidence))
             {
                 Util.Log($"RepetitionDetector: stream for prompt '{prompt.Name}' on model '{model.Name}' entered a degenerate loop; " +
                          $"stopping generation — {loopEvidence}");

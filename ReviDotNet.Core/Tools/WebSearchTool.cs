@@ -21,7 +21,13 @@ public class WebSearchTool : IBuiltInTool
     public string Name => "web-search";
     public string Description => "Searches the web and returns a list of relevant results for the given query.";
 
-    private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    /// <summary>Hard cap on returned characters so large search responses cannot blow an agent's context window.</summary>
+    private const int MaxChars = 50_000;
+
+    private static readonly HttpClient _http = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    }) { Timeout = TimeSpan.FromSeconds(30) };
 
     public async Task<ToolCallResult> ExecuteAsync(string input, CancellationToken token)
     {
@@ -62,11 +68,18 @@ public class WebSearchTool : IBuiltInTool
                 };
             }
 
+            if (body.Length > MaxChars)
+                body = body[..MaxChars] + "\n\n[...truncated]";
+
             return new ToolCallResult
             {
                 ToolName = Name,
                 Output = body
             };
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

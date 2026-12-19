@@ -33,7 +33,7 @@ public class ReviLogger : IReviLogger
 	private static FileSystemWatcher? _limiterWatcher;
 	private static string? _limiterPath;
 	private static readonly object LogLock = new object();
-	private static readonly SemaphoreSlim DumpLogSemaphore = new SemaphoreSlim(1, 1);
+	private static long _dumpLogSequence;
 	private static readonly DateTime SessionTime = DateTime.Now;
 	
 	// Process-wide identity so all logger instances in this process share the same InstanceId
@@ -54,6 +54,12 @@ public class ReviLogger : IReviLogger
 	
 	// Overridable category/type name used for prefix formatting; generic logger overrides this
 	protected virtual string? CategoryName => null;
+
+	/// <summary>
+	/// Whether diagnostic dump formatting and file dumps are enabled for this logger.
+	/// Driven by <see cref="RlogConfiguration.EnableDumpLog"/> (defaults to <see langword="false"/>).
+	/// </summary>
+	public virtual bool IsDumpEnabled => _rlogConfig.EnableDumpLog;
 	
 	public ReviLogger(
 		IRlogEventPublisher eventPublisher,
@@ -409,14 +415,13 @@ public class ReviLogger : IReviLogger
 		// parent builders, the console, the in-memory Rlog record, and the event publisher (e.g. Mongo).
 		message = Util.RedactSecrets(message);
 
-		// Traverse through all parents and append to StringBuilder as appropriate
-		// Optimized to avoid unnecessary traversal if no parent has a builder
-		if (parent?.Builder != null || parent?.Parent != null)
+		// Traverse through all parents and append to each ancestor's bounded lazy StringBuilder
+		if (parent is not null)
 		{
 			Rlog? selected = parent;
 			while (selected is not null)
 			{
-				selected.Builder?.AppendLine(message);
+				selected.AppendChildMessage(message);
 				selected = selected.Parent; 
 			}
 		}
@@ -1057,8 +1062,6 @@ public class ReviLogger : IReviLogger
 		if (string.IsNullOrEmpty(textToDump))
 			return;
 
-		await DumpLogSemaphore.WaitAsync();
-
 		try
 		{
 			// Capture stack trace
@@ -1080,8 +1083,9 @@ public class ReviLogger : IReviLogger
 					
 					if (record != null)
 					{
-						string tags = $"dump session_{SessionTime:yyyy-MMM-dd_HH-mm-ss} ";
-						tags += record.Tags?.ToString();
+						string tags = $"dump session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}";
+						if (record.Tags is { Length: > 0 })
+							tags += " " + string.Join(' ', record.Tags);
 						
 						rlogEvent = new RlogEvent
 						{
@@ -1126,45 +1130,35 @@ public class ReviLogger : IReviLogger
 			}
 			
 			string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-			string fileSuffix = "_1";
-			int counter = 2;
-			
-			string fullFilePath;
 			string folder = $"session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}";
-			
-			do
-			{
-				// Formatting the filename
-				string fileName = $"{fileNamePrefix}{fileSuffix}.txt";
-				
-				// Create the file path
-				fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
-				fileSuffix = "_" + counter++;
-				
-				if (counter > 100000)
-				{
-					throw new Exception("Util.LogDump: Too many duplicate file names detected! Failing out...");
-				}
-			}
-			while (File.Exists(fullFilePath));
+			string fullFilePath = BuildUniqueDumpPath(homeFolder, folder, fileNamePrefix, "txt");
 
 			// Ensure that the directory exists
 			string? directory = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 
 			// Writing text to the file
 			await File.WriteAllTextAsync(fullFilePath, textToDump);
-			//Log($"Util.LogDump: Saved {fileName}");
 		}
 		catch (Exception ex)
 		{
 			Util.Log($"DumpLog failed! {ex.Message}");
 			throw;
 		}
-		finally
-		{
-			DumpLogSemaphore.Release();
-		}
+	}
+
+	/// <summary>
+	/// Builds an O(1) collision-free dump file path using an atomic monotonic sequence and short GUID suffix
+	/// so dumping never scans the filesystem or fails after 100,000 files.
+	/// </summary>
+	internal static string BuildUniqueDumpPath(string homeFolder, string folder, string fileNamePrefix, string extension)
+	{
+		long seq = Interlocked.Increment(ref _dumpLogSequence);
+		string uniqueSuffix = Guid.NewGuid().ToString("N")[..8];
+		string safeExt = string.IsNullOrWhiteSpace(extension) ? "txt" : extension.TrimStart('.');
+		string fileName = $"{fileNamePrefix}_{seq}_{uniqueSuffix}.{safeExt}";
+		return Path.Combine(homeFolder, "ResenLogs", folder, fileName);
 	}
 
 	/// <summary>
@@ -1178,39 +1172,22 @@ public class ReviLogger : IReviLogger
 		if (imageBytes == null || imageBytes.Length == 0)
 			return;
 
-		await DumpLogSemaphore.WaitAsync();
 		try
 		{
-			var homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-			var fileSuffix = "_1";
-			var counter = 2;
-			string fileName;
-			string fullFilePath;
+			string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 			string folder = $"session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}";
 			string safeExt = string.IsNullOrWhiteSpace(extension) ? "png" : extension.TrimStart('.');
-
-			do
-			{
-				fileName = $"{fileNamePrefix}{fileSuffix}.{safeExt}";
-				fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
-				fileSuffix = "_" + counter++;
-				if (counter > 1000)
-					throw new Exception("Util.DumpImage: Too many duplicate file names detected! Failing out...");
-			}
-			while (File.Exists(fullFilePath));
+			string fullFilePath = BuildUniqueDumpPath(homeFolder, folder, fileNamePrefix, safeExt);
 
 			string? directory = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 			await File.WriteAllBytesAsync(fullFilePath, imageBytes);
 		}
 		catch (Exception ex)
 		{
 			Util.Log($"DumpImage failed! {ex.Message}");
 			throw;
-		}
-		finally
-		{
-			DumpLogSemaphore.Release();
 		}
 	}
 

@@ -77,7 +77,7 @@ internal class Infer
 
 					// Prompt specific checks
 					totalLength = promptString.Length;
-					if (Util.EstTokenCountFromCharCount(totalLength) > model.ContextWindow)
+					if (model.ContextWindow > 0 && Util.EstTokenCountFromCharCount(totalLength) >= model.ContextWindow)
 						throw new Exception("Too many tokens!");
 
 					// Prompt completion
@@ -111,7 +111,7 @@ internal class Infer
 
 					// Chat specific checks
 					totalLength = messages.Sum(msg => msg.Role.Length + msg.Content.Length);
-					if (Util.EstTokenCountFromCharCount(totalLength) > model.ContextWindow)
+					if (model.ContextWindow > 0 && Util.EstTokenCountFromCharCount(totalLength) >= model.ContextWindow)
 						throw new Exception("Too many tokens!");
 
 					// Chat completion
@@ -140,6 +140,10 @@ internal class Infer
 				}
 			}
 		}
+		catch (OperationCanceledException) when (token.IsCancellationRequested)
+		{
+			throw;
+		}
 		catch (Exception e)
 		{
 			Util.Log($"CallInference Exception: \"{e.Message}\"");
@@ -153,12 +157,14 @@ internal class Infer
 			response.FinishReason = "repetition";
 		}
 
-		// Logging and Observability
-		// Update to match new response object
-		string providerString = ""; //= JsonConvert.SerializeObject(providerInfo, Formatting.Indented);
-		string dump =
-			$"CallInference:\n\nProviderInfo:\n{providerString}\n\nMessages:\n{prompt}\n\nOutput:\n";
-		await Util.DumpLog(dump, "inference");
+		if (Util.IsDumpEnabled)
+		{
+			// Logging and Observability
+			string providerString = "";
+			string dump =
+				$"CallInference:\n\nProviderInfo:\n{providerString}\n\nMessages:\n{prompt}\n\nOutput:\n";
+			await Util.DumpLog(dump, "inference");
+		}
 
 		return response;
 	}
@@ -397,7 +403,7 @@ internal class Infer
 				{
 					// Prompt specific checks
 					totalLength = promptString.Length;
-					if (Util.EstTokenCountFromCharCount(totalLength) > model.ContextWindow)
+					if (model.ContextWindow > 0 && Util.EstTokenCountFromCharCount(totalLength) >= model.ContextWindow)
 						throw new Exception("Too many tokens!");
 
 					// Streaming prompt completion
@@ -429,7 +435,7 @@ internal class Infer
 				{
 					// Chat specific checks
 					totalLength = messages.Sum(msg => msg.Role.Length + msg.Content.Length);
-					if (Util.EstTokenCountFromCharCount(totalLength) > model.ContextWindow)
+					if (model.ContextWindow > 0 && Util.EstTokenCountFromCharCount(totalLength) >= model.ContextWindow)
 						throw new Exception("Too many tokens!");
 
 					// Streaming chat completion

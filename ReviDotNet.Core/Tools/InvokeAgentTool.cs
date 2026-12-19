@@ -104,11 +104,16 @@ public class InvokeAgentTool : IBuiltInTool
                 ToolName = Name,
                 Output = result.FinalOutput ?? "",
                 Failed = result.ExitReason != AgentExitReason.Completed,
+                Cost = result.Cost,
                 ErrorMessage = result.ExitReason == AgentExitReason.Completed
                     ? null
                     : $"Sub-agent '{req.Agent}' exited with {result.ExitReason}" +
                       (string.IsNullOrEmpty(result.GuardrailViolationMessage) ? "" : $": {result.GuardrailViolationMessage}")
             };
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

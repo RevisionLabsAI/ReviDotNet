@@ -30,6 +30,7 @@ public class InferClient : IDisposable
     private readonly InferenceHttpClient _inferenceHttpClient;
     private readonly StreamingProcessor _streamingProcessor;
     private readonly PayloadTransformer _payloadTransformer;
+    private int _disposed;
     #endregion
     
 
@@ -113,7 +114,8 @@ public class InferClient : IDisposable
             JsonSchemaMode = jsonSchemaMode,
             ApiVersionPath = normalizedVersionPath,
             ProviderName = providerName,
-            RoutingPolicy = routingPolicy
+            RoutingPolicy = routingPolicy,
+            InactivityTimeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 60
         };
         
         // Create shared resources
@@ -131,8 +133,12 @@ public class InferClient : IDisposable
         if (apiUrl.EndsWith("v1/responses"))
             throw new Exception("Please remove v1/responses from the end of API URL");
         
-        // Use provided HttpClient if available (for testing), otherwise create a new one
-        _httpClient = httpClientOverride ?? new HttpClient { BaseAddress = new Uri(apiUrl) };
+        // Use provided HttpClient if available (for testing), otherwise create a new one with
+        // PooledConnectionLifetime so long-lived clients respect DNS changes without socket exhaustion.
+        _httpClient = httpClientOverride ?? new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        }) { BaseAddress = new Uri(apiUrl) };
         if (_httpClient.BaseAddress is null)
         {
             _httpClient.BaseAddress = new Uri(apiUrl);
@@ -165,7 +171,9 @@ public class InferClient : IDisposable
                 _httpClient.DefaultRequestHeaders.Add("Authorization", $"Bearer {_config.ApiKey}");
             }
         }
-        _httpClient.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+        // Enforce timeouts per call via scoped inactivity/body CancellationTokenSources rather than
+        // HttpClient.Timeout, so provider timeout-seconds never undercuts a larger per-call inactivity timeout.
+        _httpClient.Timeout = Timeout.InfiniteTimeSpan;
         
         // Initialize components with shared dependencies
         _rateLimiter = new RateLimiter(delayBetweenRequestsMs);
@@ -199,6 +207,23 @@ public class InferClient : IDisposable
         string.IsNullOrEmpty(_config.ApiVersionPath) ? path : _config.ApiVersionPath + "/" + path;
 
     /// <summary>
+    /// Resolves the protocol-specific relative endpoint path for prompt/chat, streaming/non-streaming requests.
+    /// </summary>
+    private string ResolveEndpoint(string model, bool isChat, bool isStreaming)
+    {
+        if (_config.Protocol == Protocol.Gemini)
+            return isStreaming
+                ? $"v1beta/models/{model}:streamGenerateContent?alt=sse"
+                : $"v1beta/models/{model}:generateContent";
+        if (_config.Protocol == Protocol.Claude)
+            return "v1/messages";
+        return OpenAiEndpoint(isChat ? "chat/completions" : "completions");
+    }
+
+    private int DefaultInactivityTimeoutSeconds =>
+        _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
+
+    /// <summary>
     /// Opens a native tool-use chat client on this provider's connection. Only the Claude protocol
     /// supports it today; other protocols throw <see cref="NotSupportedException"/>.
     /// </summary>
@@ -228,10 +253,13 @@ public class InferClient : IDisposable
     
     #region Disposal
     /// <summary>
-    /// Disposes the HttpClient instance.
+    /// Disposes the HttpClient instance and internal synchronization primitives. Safe to call more than once.
     /// </summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _httpClient?.Dispose();
         _inferenceHttpClient?.Dispose();
         _streamingProcessor?.Dispose();
@@ -324,42 +352,49 @@ public class InferClient : IDisposable
             geminiSafetyThreshold);
         
         // Use appropriate endpoint based on protocol
-        string endpoint;
-        if (_config.Protocol == Protocol.Gemini)
-            endpoint = $"v1beta/models/{model}:generateContent";
-        else if (_config.Protocol == Protocol.Claude)
-            endpoint = "v1/messages";
-        else
-            endpoint = OpenAiEndpoint("completions");
+        string endpoint = ResolveEndpoint(model, isChat: false, isStreaming: false);
 
         CompletionResult result;
-        string payloadDebug = $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''";
+        string? payloadDebug = Util.IsDumpEnabled
+            ? $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''"
+            : null;
         
         try
         {
-            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds);
+            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? DefaultInactivityTimeoutSeconds);
             result = BuildResponse(prompt, serverResponse);
         }
 
         // Dump error message if an exception occurred
         catch (Exception e)
         {
-            string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Completion\n" +
-                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                 $"# Payload\n{payloadDebug}\n\n" +
-                                 $"# Exception\n{e.Message}\n\n";
-            Util.Log(errorMessage);
-            await Util.DumpLog(errorMessage, "ic-generate-prompt-error");
+            string redactedUrl = Util.RedactSecrets(_httpClient.BaseAddress + endpoint);
+            if (payloadDebug is not null)
+            {
+                string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Completion\n" +
+                                     $"# URL\n{redactedUrl}\n\n" +
+                                     $"# Payload\n{payloadDebug}\n\n" +
+                                     $"# Exception\n{e.Message}\n\n";
+                Util.Log(errorMessage);
+                await Util.DumpLog(errorMessage, "ic-generate-prompt-error");
+            }
+            else
+            {
+                Util.Log($"ReviDotNet.GenerateAsync() Error Generating Completion ({redactedUrl}): {e.Message}");
+            }
             throw;
         }
         
-        // Dump successful logging if successful
-        string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
-        string dumpMessage = $"### ReviDotNet.GenerateAsync() Prompt Completion\n" +
-                             $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                             $"# Payload\n{payloadDebug}\n\n" +
-                             $"# Response\n{responseDebug}\n\n";
-        await Util.DumpLog(dumpMessage, "ic-generate-prompt");
+        // Dump successful logging only when debug dumping is enabled
+        if (payloadDebug is not null)
+        {
+            string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
+            string dumpMessage = $"### ReviDotNet.GenerateAsync() Prompt Completion\n" +
+                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
+                                 $"# Payload\n{payloadDebug}\n\n" +
+                                 $"# Response\n{responseDebug}\n\n";
+            await Util.DumpLog(dumpMessage, "ic-generate-prompt");
+        }
         
         return result;
     }
@@ -467,46 +502,49 @@ public class InferClient : IDisposable
             thinking,
             geminiSafetyThreshold);
 
-        string endpoint;
-        if (_config.Protocol == Protocol.Gemini)
-            endpoint = $"v1beta/models/{model}:generateContent";
-        else if (_config.Protocol == Protocol.Claude)
-        {
-            endpoint = "v1/messages";
-        }
-        else
-        {
-            endpoint = OpenAiEndpoint("chat/completions");
-        }
+        string endpoint = ResolveEndpoint(model, isChat: true, isStreaming: false);
 
         CompletionResult result;
-        string payloadDebug = $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''";
+        string? payloadDebug = Util.IsDumpEnabled
+            ? $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''"
+            : null;
 
         try
         {
-            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds);
+            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? DefaultInactivityTimeoutSeconds);
             result = BuildResponse(messages, serverResponse);
         }
         
         // Dump error message if exception occurred
         catch (Exception e)
         {
-            string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Chat Completion\n" +
-                                  $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                  $"# Payload\n{payloadDebug}\n\n" +
-                                  $"# Exception\n{e.Message}\n\n";
-            Util.Log(errorMessage);
-            await Util.DumpLog(errorMessage, "ic-generate-chat-error");
+            string redactedUrl = Util.RedactSecrets(_httpClient.BaseAddress + endpoint);
+            if (payloadDebug is not null)
+            {
+                string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Chat Completion\n" +
+                                      $"# URL\n{redactedUrl}\n\n" +
+                                      $"# Payload\n{payloadDebug}\n\n" +
+                                      $"# Exception\n{e.Message}\n\n";
+                Util.Log(errorMessage);
+                await Util.DumpLog(errorMessage, "ic-generate-chat-error");
+            }
+            else
+            {
+                Util.Log($"ReviDotNet.GenerateAsync() Error Generating Chat Completion ({redactedUrl}): {e.Message}");
+            }
             throw;
         }
 
-        // Dump successful logging if successful
-        string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
-        string dumpMessage = $"### ReviDotNet.GenerateAsync() Chat Completion\n" +
-                             $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                             $"# Payload\n{payloadDebug}\n\n" +
-                             $"# Response\n{responseDebug}\n\n";
-        await Util.DumpLog(dumpMessage, "ic-generate-chat");
+        // Dump successful logging only when debug dumping is enabled
+        if (payloadDebug is not null)
+        {
+            string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
+            string dumpMessage = $"### ReviDotNet.GenerateAsync() Chat Completion\n" +
+                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
+                                 $"# Payload\n{payloadDebug}\n\n" +
+                                 $"# Response\n{responseDebug}\n\n";
+            await Util.DumpLog(dumpMessage, "ic-generate-chat");
+        }
         
         return result;
     }
@@ -615,30 +653,43 @@ public class InferClient : IDisposable
         string endpoint = OpenAiEndpoint("responses");
 
         CompletionResult result;
-        string payloadDebug = $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''";
+        string? payloadDebug = Util.IsDumpEnabled
+            ? $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''"
+            : null;
 
         try
         {
-            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds);
+            Dictionary<string, string> serverResponse = await _inferenceHttpClient.ExecuteRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? DefaultInactivityTimeoutSeconds);
             result = BuildResponse(items, serverResponse);
         }
         catch (Exception e)
         {
-            string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Responses Completion\n" +
-                                  $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                  $"# Payload\n{payloadDebug}\n\n" +
-                                  $"# Exception\n{e.Message}\n\n";
-            Util.Log(errorMessage);
-            await Util.DumpLog(errorMessage, "ic-generate-responses-error");
+            string redactedUrl = Util.RedactSecrets(_httpClient.BaseAddress + endpoint);
+            if (payloadDebug is not null)
+            {
+                string errorMessage = $"### ReviDotNet.GenerateAsync() Error Generating Responses Completion\n" +
+                                      $"# URL\n{redactedUrl}\n\n" +
+                                      $"# Payload\n{payloadDebug}\n\n" +
+                                      $"# Exception\n{e.Message}\n\n";
+                Util.Log(errorMessage);
+                await Util.DumpLog(errorMessage, "ic-generate-responses-error");
+            }
+            else
+            {
+                Util.Log($"ReviDotNet.GenerateAsync() Error Generating Responses Completion ({redactedUrl}): {e.Message}");
+            }
             throw;
         }
 
-        string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
-        string dumpMessage = $"### ReviDotNet.GenerateAsync() Responses Completion\n" +
-                             $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                             $"# Payload\n{payloadDebug}\n\n" +
-                             $"# Response\n{responseDebug}\n\n";
-        await Util.DumpLog(dumpMessage, "ic-generate-responses");
+        if (payloadDebug is not null)
+        {
+            string responseDebug = $"'''\n{JsonConvert.SerializeObject(result, Formatting.Indented)}\n'''";
+            string dumpMessage = $"### ReviDotNet.GenerateAsync() Responses Completion\n" +
+                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
+                                 $"# Payload\n{payloadDebug}\n\n" +
+                                 $"# Response\n{responseDebug}\n\n";
+            await Util.DumpLog(dumpMessage, "ic-generate-responses");
+        }
 
         return result;
     }
@@ -714,7 +765,8 @@ public class InferClient : IDisposable
             string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Error - Prompt Streaming Not Supported\n" +
                                  $"# Error\nAttempting prompt completion on provider that does not support it\n\n";
             Util.Log(errorMessage);
-            Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-prompt-error"));
+            if (Util.IsDumpEnabled)
+                _ = Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-prompt-error"));
             throw new Exception("Attempting prompt completion on provider that does not support it");
         }
 
@@ -746,52 +798,57 @@ public class InferClient : IDisposable
             geminiSafetyThreshold);
         
         // Use appropriate endpoint based on protocol
-        string endpoint;
-        if (_config.Protocol == Protocol.Gemini)
-            endpoint = $"v1beta/models/{model}:streamGenerateContent?alt=sse";
-        else if (_config.Protocol == Protocol.Claude)
-            endpoint = "v1/messages";
-        else
-            endpoint = OpenAiEndpoint("completions");
+        string endpoint = ResolveEndpoint(model, isChat: false, isStreaming: true);
 
-        string payloadDebug = $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''";
-        
-        // Log the start of streaming request
-        /*string startMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Started\n" +
-                             $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                             $"# Payload\n{payloadDebug}\n\n";
-        Task.Run(async () => await Util.DumpLog(startMessage, "ic-stream-prompt-start"));*/
+        bool dumpEnabled = Util.IsDumpEnabled;
+        string? payloadDebug = dumpEnabled
+            ? $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''"
+            : null;
         
         try
         {
-            IAsyncEnumerable<string> streamingEnumerable = _streamingProcessor.ExecuteStreamingRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds);
-            return _streamingProcessor.CreateStreamingResultWrapper(streamingEnumerable, cancellationToken, 
-                async (completion, fullResponse) => {
-                    // This callback will be called when streaming completes with the full response
-                    string completionMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Completed\n" +
+            IAsyncEnumerable<string> streamingEnumerable = _streamingProcessor.ExecuteStreamingRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? DefaultInactivityTimeoutSeconds);
+            return _streamingProcessor.CreateStreamingResultWrapper(
+                streamingEnumerable,
+                cancellationToken,
+                dumpEnabled
+                    ? async (completion, fullResponse) =>
+                    {
+                        string completionMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Completed\n" +
+                                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
+                                                 $"# Payload\n{payloadDebug}\n\n" +
+                                                 $"# Response\n'''\n{fullResponse}\n'''\n\n" +
+                                                 $"# Completion Info\n{JsonConvert.SerializeObject(completion, Formatting.Indented)}\n\n";
+                        await Util.DumpLog(completionMessage, "ic-stream-prompt");
+                    }
+                    : null,
+                dumpEnabled
+                    ? async (ex) =>
+                    {
+                        string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Error\n" +
                                              $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
                                              $"# Payload\n{payloadDebug}\n\n" +
-                                             $"# Response\n'''\n{fullResponse}\n'''\n\n" +
-                                             $"# Completion Info\n{JsonConvert.SerializeObject(completion, Formatting.Indented)}\n\n";
-                    await Util.DumpLog(completionMessage, "ic-stream-prompt");
-                },
-                async (ex) => {
-                    // This callback will be called if streaming fails
-                    string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Error\n" +
-                                         $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                         $"# Payload\n{payloadDebug}\n\n" +
-                                         $"# Exception\n{ex.Message}\n\n";
-                    await Util.DumpLog(errorMessage, "ic-stream-prompt-error");
-                });
+                                             $"# Exception\n{ex.Message}\n\n";
+                        await Util.DumpLog(errorMessage, "ic-stream-prompt-error");
+                    }
+                    : null);
         }
         catch (Exception e)
         {
-            string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Setup Error\n" +
-                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                 $"# Payload\n{payloadDebug}\n\n" +
-                                 $"# Exception\n{e.Message}\n\n";
-            Util.Log(errorMessage);
-            Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-prompt-error"));
+            string redactedUrl = Util.RedactSecrets(_httpClient.BaseAddress + endpoint);
+            if (payloadDebug is not null)
+            {
+                string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Prompt Streaming - Setup Error\n" +
+                                     $"# URL\n{redactedUrl}\n\n" +
+                                     $"# Payload\n{payloadDebug}\n\n" +
+                                     $"# Exception\n{e.Message}\n\n";
+                Util.Log(errorMessage);
+                _ = Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-prompt-error"));
+            }
+            else
+            {
+                Util.Log($"ReviDotNet.GenerateStreamAsync() Prompt Streaming - Setup Error ({redactedUrl}): {e.Message}");
+            }
             throw;
         }
     }
@@ -876,50 +933,57 @@ public class InferClient : IDisposable
             thinking,
             geminiSafetyThreshold);
 
-        string endpoint;
-        if (_config.Protocol == Protocol.Gemini)
-            endpoint = $"v1beta/models/{model}:streamGenerateContent?alt=sse";
-        else
-            endpoint = OpenAiEndpoint("chat/completions");
+        string endpoint = ResolveEndpoint(model, isChat: true, isStreaming: true);
 
-        string payloadDebug = $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''";
-        
-        // Log the start of streaming request
-        /*string startMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Started\n" +
-                             $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                             $"# Payload\n{payloadDebug}\n\n";
-        Task.Run(async () => await Util.DumpLog(startMessage, "ic-stream-chat-start"));*/
+        bool dumpEnabled = Util.IsDumpEnabled;
+        string? payloadDebug = dumpEnabled
+            ? $"'''\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}\n'''"
+            : null;
 
         try
         {
-            var streamingEnumerable = _streamingProcessor.ExecuteStreamingRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds);
-            return _streamingProcessor.CreateStreamingResultWrapper(streamingEnumerable, cancellationToken,
-                async (completion, fullResponse) => {
-                    // This callback will be called when streaming completes with the full response
-                    string completionMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Completed\n" +
+            IAsyncEnumerable<string> streamingEnumerable = _streamingProcessor.ExecuteStreamingRequest(endpoint, parameters, cancellationToken, inactivityTimeoutSeconds ?? DefaultInactivityTimeoutSeconds);
+            return _streamingProcessor.CreateStreamingResultWrapper(
+                streamingEnumerable,
+                cancellationToken,
+                dumpEnabled
+                    ? async (completion, fullResponse) =>
+                    {
+                        string completionMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Completed\n" +
+                                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
+                                                 $"# Payload\n{payloadDebug}\n\n" +
+                                                 $"# Response\n'''\n{fullResponse}\n'''\n\n" +
+                                                 $"# Completion Info\n{JsonConvert.SerializeObject(completion, Formatting.Indented)}\n\n";
+                        await Util.DumpLog(completionMessage, "ic-stream-chat");
+                    }
+                    : null,
+                dumpEnabled
+                    ? async (ex) =>
+                    {
+                        string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Error\n" +
                                              $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
                                              $"# Payload\n{payloadDebug}\n\n" +
-                                             $"# Response\n'''\n{fullResponse}\n'''\n\n" +
-                                             $"# Completion Info\n{JsonConvert.SerializeObject(completion, Formatting.Indented)}\n\n";
-                    await Util.DumpLog(completionMessage, "ic-stream-chat");
-                },
-                async (ex) => {
-                    // This callback will be called if streaming fails
-                    string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Error\n" +
-                                         $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                         $"# Payload\n{payloadDebug}\n\n" +
-                                         $"# Exception\n{ex.Message}\n\n";
-                    await Util.DumpLog(errorMessage, "ic-stream-chat-error");
-                });
+                                             $"# Exception\n{ex.Message}\n\n";
+                        await Util.DumpLog(errorMessage, "ic-stream-chat-error");
+                    }
+                    : null);
         }
         catch (Exception ex)
         {
-            string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Setup Error\n" +
-                                 $"# URL\n{Util.RedactSecrets(_httpClient.BaseAddress + endpoint)}\n\n" +
-                                 $"# Payload\n{payloadDebug}\n\n" +
-                                 $"# Exception\n{ex.Message}\n\n";
-            Util.Log(errorMessage);
-            Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-chat-error"));
+            string redactedUrl = Util.RedactSecrets(_httpClient.BaseAddress + endpoint);
+            if (payloadDebug is not null)
+            {
+                string errorMessage = $"### ReviDotNet.GenerateStreamAsync() Chat Streaming - Setup Error\n" +
+                                     $"# URL\n{redactedUrl}\n\n" +
+                                     $"# Payload\n{payloadDebug}\n\n" +
+                                     $"# Exception\n{ex.Message}\n\n";
+                Util.Log(errorMessage);
+                _ = Task.Run(async () => await Util.DumpLog(errorMessage, "ic-stream-chat-error"));
+            }
+            else
+            {
+                Util.Log($"ReviDotNet.GenerateStreamAsync() Chat Streaming - Setup Error ({redactedUrl}): {ex.Message}");
+            }
             throw;
         }
     }

@@ -72,6 +72,10 @@ public class WebScrapeTool : IBuiltInTool
                 Output = output.Trim()
             };
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return new ToolCallResult

@@ -96,7 +96,7 @@ public sealed class ReadFileTool : IBuiltInTool
             string answer = await FileReader.ReadAsync(_models, file, query, token, _extractor);
             return new ToolCallResult { ToolName = Name, Output = answer };
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             return new ToolCallResult { ToolName = Name, Failed = true, ErrorMessage = $"Failed to read '{file.Name}': {ex.Message}" };
@@ -161,7 +161,7 @@ public sealed class SearchFilesTool : IBuiltInTool
             token.ThrowIfCancellationRequested();
             sb.AppendLine($"## {file.Name}");
             try { sb.AppendLine(await FileReader.ReadAsync(_models, file, query, token, _extractor)); }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception ex) { sb.AppendLine($"(could not read: {ex.Message})"); }
             sb.AppendLine();
         }
@@ -215,18 +215,34 @@ internal static class FileReader
         {
             string? body = ExtractBody(file, extractor ?? new DocumentTextExtractor());
             if (body is null) return $"(Unsupported document format: {file.MediaType}. Register a format-aware extractor for document-search.)";
+
+            string header = $"File: {file.Name} ({file.MediaType})\nRequest: {query}\n\n--- FILE CONTENT ---\n";
+            if (reader.ContextWindow > 0)
+            {
+                // Leave room for system prompt, query header, and completion output.
+                int reservedChars = system.Length + header.Length + (1200 * 4) + 512;
+                int maxBodyChars = Math.Max(512, (reader.ContextWindow * 3) - reservedChars);
+                if (body.Length > maxBodyChars)
+                {
+                    body = body[..maxBodyChars] + $"\n\n[…truncated to fit reader model '{reader.Name}' context window ({reader.ContextWindow:N0} tokens).]";
+                }
+            }
+
             messages = new List<Message>
             {
                 new("system", system),
-                new("user", $"File: {file.Name} ({file.MediaType})\nRequest: {query}\n\n--- FILE CONTENT ---\n{body}")
+                new("user", header + body)
             };
         }
+
+        int estInputTokens = Util.EstTokenCountFromCharCount(messages.Sum(m => m.Role.Length + m.Content.Length));
+        int? clampedMaxTokens = TokenBudgetGuard.Clamp(1200, estInputTokens, reader, "read-file");
 
         CompletionResult result = await reader.Provider.InferenceClient.GenerateAsync(
             messages: messages,
             model: reader.ModelString,
             temperature: 0.2f,
-            maxTokens: 1200,
+            maxTokens: clampedMaxTokens,
             guidanceType: GuidanceType.Disabled,
             cancellationToken: token);
 
@@ -269,16 +285,16 @@ internal static class FileReader
     {
         if (needVision)
         {
-            var flagged = models.GetAll().FirstOrDefault(m => m.Provider?.InferenceClient is not null && m.EffectiveSupportsVision);
+            ModelProfile? flagged = models.GetAll().FirstOrDefault(m => m.Enabled && m.Provider?.InferenceClient is not null && m.EffectiveSupportsVision);
             if (flagged is not null) return flagged;
         }
 
-        foreach (var name in PreferredReaders)
+        foreach (string name in PreferredReaders)
         {
-            var m = models.Get(name);
-            if (m?.Provider?.InferenceClient is not null) return m;
+            ModelProfile? m = models.Get(name);
+            if (m is { Enabled: true, Provider.InferenceClient: not null }) return m;
         }
 
-        return models.GetAll().FirstOrDefault(m => m.Provider?.InferenceClient is not null);
+        return models.GetAll().FirstOrDefault(m => m.Enabled && m.Provider?.InferenceClient is not null);
     }
 }

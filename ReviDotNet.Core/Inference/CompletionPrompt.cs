@@ -175,7 +175,7 @@ public static class CompletionPrompt
 				if (systemSection.Contains(placeholder, StringComparison.OrdinalIgnoreCase))
 				{
 					matched.Add(input.Identifier);
-					systemSection = Regex.Replace(systemSection, Regex.Escape(placeholder), input.Text, RegexOptions.IgnoreCase);
+					systemSection = systemSection.Replace(placeholder, input.Text, StringComparison.OrdinalIgnoreCase);
 					if (systemInputType == InputType.Both)
 					{
 						listedInputs.Remove(input);
@@ -192,7 +192,7 @@ public static class CompletionPrompt
 				if (instructionSection.Contains(placeholder, StringComparison.OrdinalIgnoreCase))
 				{
 					matched.Add(input.Identifier);
-					instructionSection = Regex.Replace(instructionSection, Regex.Escape(placeholder), input.Text, RegexOptions.IgnoreCase);
+					instructionSection = instructionSection.Replace(placeholder, input.Text, StringComparison.OrdinalIgnoreCase);
 					if (instructionInputType == InputType.Both)
 					{
 						listedInputs.Remove(input);
