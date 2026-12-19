@@ -11,4 +11,12 @@
         <PackageVersion>0.1.0</PackageVersion>
     </PropertyGroup>
 
+    <!-- Audit transitive packages too, not just direct ones. The .NET 10 SDK does this by default only
+         for net10.0+ projects, so these net9.0 projects resolved vulnerable transitive packages
+         (System.Text.Json 10.0.0, Microsoft.Bcl.Cryptography 10.0.2) without a single build warning;
+         they only showed up when listing vulnerable packages with transitive ones included. -->
+    <PropertyGroup>
+        <NuGetAuditMode>all</NuGetAuditMode>
+    </PropertyGroup>
+
 </Project>
