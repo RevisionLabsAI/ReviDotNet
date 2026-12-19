@@ -35,6 +35,19 @@ public class ProxyNavigationException : Exception
 }
 
 /// <summary>
+/// Raised when a page is requested while <see cref="BrowserConfiguration.Enabled"/> is off. Nothing has been
+/// downloaded or started.
+/// </summary>
+public class BrowserDisabledException : InvalidOperationException
+{
+    /// <summary>Creates the exception with a message that names the setting.</summary>
+    public BrowserDisabledException()
+        : base("The local browser is turned off. Set Browser:Enabled (BrowserConfiguration.Enabled) to true to use it.")
+    {
+    }
+}
+
+/// <summary>
 /// Provides high-level browser/page acquisition over PuppeteerSharp with:
 /// - Optional per-proxy Chromium instances and rotation
 /// - Per-IP rate limiting via <see cref="BrowserRateLimiter"/>
@@ -126,7 +139,7 @@ public class BrowserService : IBrowserService
     }
 
     /// <summary>
-    /// Ensures Chromium is available and proxies are initialized (idempotent).
+    /// Initializes proxies and, only when the browser is enabled, makes sure Chromium is available (idempotent).
     /// </summary>
     public async Task InitAsync(CancellationToken cancellationToken = default)
     {
@@ -137,8 +150,9 @@ public class BrowserService : IBrowserService
             _initialized = true; // mark before awaiting to avoid re-entry
         }
 
-        // Ensure Chromium present (downloads if missing)
-        await _ensureChromium();
+        // Download Chromium if missing, unless the browser is off or an installed Chrome is configured
+        if (_browserConfig.Enabled && string.IsNullOrWhiteSpace(_browserConfig.ChromeExecutablePath))
+            await _ensureChromium();
 
         // Load proxies from optional configured file; always ensures a "default" key
         string? proxyFile = _browserConfig.ProxyListPath; // optional
@@ -224,8 +238,12 @@ public class BrowserService : IBrowserService
     /// - Sets user agent (override or generated)
     /// - Optionally navigates to InitialUrl with timeout
     /// </summary>
+    /// <exception cref="BrowserDisabledException">The browser is turned off in the configuration.</exception>
     public async Task<IPage> AcquirePageAsync(BrowserRequestOptions options, CancellationToken cancellationToken = default)
     {
+        if (!_browserConfig.Enabled)
+            throw new BrowserDisabledException();
+
         await InitAsync(cancellationToken);
 
         ProxyEntry proxy;

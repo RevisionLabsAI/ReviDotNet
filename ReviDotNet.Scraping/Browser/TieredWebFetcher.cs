@@ -19,14 +19,20 @@ public sealed class TieredWebFetcher : IWebFetcher
     private readonly IWebFetcher _browser;
     private readonly ScrapingOptions _options;
     private readonly IReviLogger<TieredWebFetcher>? _logger;
+    private readonly bool _browserAvailable;
 
     /// <summary>
     /// Creates the escalator over the HTTP and browser fetchers. Typed as <see cref="IWebFetcher"/> so
     /// the decision logic is unit-testable with fakes; DI supplies the concrete
     /// <see cref="HttpWebFetcher"/> and <see cref="BrowserWebFetcher"/>.
     /// </summary>
-    public TieredWebFetcher(IWebFetcher http, IWebFetcher browser, ScrapingOptions options, IReviLogger<TieredWebFetcher>? logger = null)
+    /// <remarks>
+    /// When <paramref name="browserAvailable"/> is false, automatic escalation is skipped so the HTTP result is
+    /// kept. A request that forces the browser still goes to it, so the caller gets its error.
+    /// </remarks>
+    public TieredWebFetcher(IWebFetcher http, IWebFetcher browser, ScrapingOptions options, IReviLogger<TieredWebFetcher>? logger = null, bool browserAvailable = true)
     {
+        _browserAvailable = browserAvailable;
         _http = http;
         _browser = browser;
         _options = options;
@@ -48,7 +54,7 @@ public sealed class TieredWebFetcher : IWebFetcher
         // Caller forbids escalation, or the request's tier ceiling doesn't permit a browser.
         if (request.RenderMode == RenderMode.HttpOnly) return http;
         if (request.MaxTier < WebFetchTier.Browser) return http;
-        if (!_options.AutoEscalate) return http;
+        if (!_options.AutoEscalate || !_browserAvailable) return http;
         if (!ShouldEscalate(http)) return http;
 
         _logger?.LogDebug($"TieredWebFetcher: escalating {request.Url} to browser " +

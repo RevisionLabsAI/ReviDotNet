@@ -155,9 +155,9 @@ public static partial class Util
 			string fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
 
 			// Ensure that the directory exists
-			string? dir = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(dir))
-				Directory.CreateDirectory(dir);
+			string? directory = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 
 			// Writing text to the file
 			await File.WriteAllTextAsync(fullFilePath, textToDump);
@@ -196,9 +196,9 @@ public static partial class Util
 			string fileName = $"{fileNamePrefix}_{seq}_{uniqueSuffix}.{safeExt}";
 			string fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
 
-			string? dir = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(dir))
-				Directory.CreateDirectory(dir);
+			string? directory = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 			await File.WriteAllBytesAsync(fullFilePath, imageBytes);
 		}
 		catch (Exception ex)
@@ -225,7 +225,7 @@ public static partial class Util
 
 		foreach (PropertyInfo property in properties)
 		{
-			object value = property.GetValue(obj);
+			object? value = property.GetValue(obj);
 			string propertyName = property.Name;
 
 			if (value != null)

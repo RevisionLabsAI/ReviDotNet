@@ -16,6 +16,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using Microsoft.DeepDev;
 using Microsoft.Extensions.Configuration;
+using MongoDB.Bson;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Revi.Configuration;
@@ -559,6 +560,9 @@ public class ReviLogger : IReviLogger
 	/// </summary>
 	/// <param name="level">The log level to check</param>
 	/// <returns>True if the level should print to console, false otherwise</returns>
+	/// <param name="className">The originating class, when known.</param>
+	/// <param name="methodName">The originating method, when known.</param>
+	/// <param name="lineNumber">The originating source line, when known.</param>
 	private bool ShouldPrintToConsole(LogLevel level, string? className, string? methodName, int? lineNumber)
 	{
 		// First, honor limiter overrides
@@ -885,11 +889,7 @@ public class ReviLogger : IReviLogger
 		return false;
 	}
 
-	/// <summary>
-	/// Writes a colorized log message to the console with appropriate prefix and colors based on log level.
-	/// </summary>
-	/// <param name="level">The log level</param>
-	/// <param name="message">The message to write</param>
+	/// <summary>Finds the application assembly name for console log prefixes.</summary>
 	private static string TryGetAppName()
 	{
 		try
@@ -1106,9 +1106,14 @@ public class ReviLogger : IReviLogger
 					}
 					else
 					{
+						// An ObjectId, never a GUID: RlogEvent.Id is mapped [BsonRepresentation(ObjectId)],
+						// so a GUID here cannot be serialized, and a Mongo sink that inserts in batches
+						// loses the whole batch around it — every event in that ~1 s window, silently.
+						// This path runs on every inference call, which made it the largest single source
+						// of missing log events (found 2026-11-08: no dump event had ever been stored).
 						rlogEvent = new RlogEvent
 						{
-							Id = Guid.NewGuid().ToString(),
+							Id = ObjectId.GenerateNewId().ToString(),
 							Level = LogLevel.Info,
 							Message = textToDump,
 							Tags = $"dump session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}",
@@ -1129,9 +1134,9 @@ public class ReviLogger : IReviLogger
 			string fullFilePath = BuildUniqueDumpPath(homeFolder, folder, fileNamePrefix, "txt");
 
 			// Ensure that the directory exists
-			string? dir = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(dir))
-				Directory.CreateDirectory(dir);
+			string? directory = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 
 			// Writing text to the file
 			await File.WriteAllTextAsync(fullFilePath, textToDump);
@@ -1174,9 +1179,9 @@ public class ReviLogger : IReviLogger
 			string safeExt = string.IsNullOrWhiteSpace(extension) ? "png" : extension.TrimStart('.');
 			string fullFilePath = BuildUniqueDumpPath(homeFolder, folder, fileNamePrefix, safeExt);
 
-			string? dir = Path.GetDirectoryName(fullFilePath);
-			if (!string.IsNullOrEmpty(dir))
-				Directory.CreateDirectory(dir);
+			string? directory = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(directory))
+				Directory.CreateDirectory(directory);
 			await File.WriteAllBytesAsync(fullFilePath, imageBytes);
 		}
 		catch (Exception ex)
@@ -1217,7 +1222,7 @@ public class ReviLogger : IReviLogger
 
 		foreach (PropertyInfo property in properties)
 		{
-			object value = property.GetValue(obj);
+			object? value = property.GetValue(obj);
 			string propertyName = property.Name;
 
 			if (value != null)

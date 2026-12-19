@@ -374,7 +374,7 @@ public sealed class PerfAuditRegressionTests
         result.FinalOutput.Should().Be("all-done");
         string lastRequest = harness.Requests.Last();
         lastRequest.Should().Contain("INITIAL_TASK_SENTINEL", "initial user message must be preserved");
-        lastRequest.Should().Contain("[...middle truncated to stay within model context window...]", "oldest large tool result should be compacted");
+        lastRequest.Should().Contain("shortened to fit the context budget", "oldest large tool result should be compacted");
     }
 
     [Fact]
@@ -405,7 +405,7 @@ public sealed class PerfAuditRegressionTests
         AgentResult result = await Agent.Run(harness.AgentName, new Dictionary<string, object> { ["task"] = new string('A', 2000) });
 
         result.ExitReason.Should().Be(AgentExitReason.GuardrailViolation);
-        result.GuardrailViolationMessage.Should().Contain("Context window");
+        result.GuardrailViolationMessage.Should().Contain("context window");
         harness.Requests.Should().BeEmpty("must not fire a doomed HTTP 400 when input already overflows context window");
     }
 

@@ -45,6 +45,7 @@ internal class InferenceHttpClient : IDisposable
     /// <param name="payload">The payload to be sent to the AI inference service. It should contain the necessary parameters for the request.</param>
     /// <param name="cancellationToken">A cancellation token that can be used to cancel the request.</param>
     /// <returns>A task that represents the asynchronous operation. The task result contains a dictionary of the response parameters.</returns>
+    /// <param name="inactivityTimeoutSeconds">Overrides the maximum interval without provider data, in seconds.</param>
     public async Task<Dictionary<string, string>> ExecuteRequest(
         string endpoint,
         Dictionary<string, object> payload,
@@ -55,7 +56,11 @@ internal class InferenceHttpClient : IDisposable
         try
         {
             await _rateLimiter.EnsureRateLimit(cancellationToken);
-            
+
+            // Read before the protocol transform: the Gemini payload drops "model" (Gemini takes it
+            // from the URL), so reading afterwards credited every Gemini call to the provider's
+            // default model.
+            string modelName = ModelNameOf(payload);
             // Handle protocol-specific payload transformation
             if (_config.Protocol == Protocol.Gemini)
             {
@@ -67,9 +72,8 @@ internal class InferenceHttpClient : IDisposable
             {
                 payload = _payloadTransformer.TransformToClaudePayload(payload);
             }
-            
+
             string body = JsonConvert.SerializeObject(payload);
-            string modelName = ModelNameOf(payload);
             int defaultInactivity = _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
             return await MakeRequestAsync(endpoint, body, cancellationToken, inactivityTimeoutSeconds ?? defaultInactivity, modelName);
         }
@@ -84,13 +88,15 @@ internal class InferenceHttpClient : IDisposable
     /// Implements a retry mechanism with exponential back-off in case of failures.
     /// </summary>
     /// <param name="endpoint">The API endpoint to which the request is sent.</param>
-    /// <param name="content">The HTTP request content to be sent in the POST request.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>A dictionary object containing the parsed key-value pairs from the API response.</returns>
     /// <remarks>
     /// If the request fails due to reasons such as a non-success status code, the method retries with an exponential back-off
     /// delay until the maximum retry limit is reached. An exception is thrown if all retry attempts fail.
     /// </remarks>
+    /// <param name="body">The serialized JSON request body.</param>
+    /// <param name="inactivityTimeoutSeconds">Overrides the maximum interval without provider data, in seconds.</param>
+    /// <param name="modelName">The model identifier used for routing and reporting.</param>
     private async Task<Dictionary<string, string>> MakeRequestAsync(
         string endpoint,
         string body,
@@ -166,7 +172,9 @@ internal class InferenceHttpClient : IDisposable
                         continue; // retry
                     }
 
-                    // Success -> read body with bounded body-read timeout so half-closed chunked streams cannot hang forever
+                    // Success -> read the body under both per-chunk inactivity watchdog and overall
+                    // body-read timeout so stalled or half-closed chunked streams cannot hang forever.
+                    await BufferBodyWithInactivityAsync(response, inactivity, uri, attempt, cancellationToken);
                     Dictionary<string, string> result = await ProcessHttpResponseAsync(response, bodyReadTimeout, uri, cancellationToken);
                     InferenceProviderMonitor.ReportSuccess(_config.ProviderName, modelName, streaming: false);
                     return result;
@@ -206,8 +214,9 @@ internal class InferenceHttpClient : IDisposable
 
     /// <summary>
     /// The model a payload names, so an outcome is attributed to the model that was actually
-    /// called rather than the provider's default. Gemini carries the model in the URL rather than
-    /// the body, so the default is the fallback there.
+    /// called rather than the provider's default. Must be read from the payload as built, before
+    /// the protocol transform: the Gemini transform drops "model" because Gemini carries it in the
+    /// URL. The provider default is only the fallback for a payload that never named a model.
     /// </summary>
     /// <param name="payload">The request payload.</param>
     /// <returns>The model name.</returns>
@@ -258,6 +267,57 @@ internal class InferenceHttpClient : IDisposable
         {
             throw new TimeoutException($"Timed out reading error response body from '{uri}' after {timeout.TotalSeconds}s.");
         }
+    }
+
+    /// <summary>
+    /// Reads a successful response's body into memory, failing when no bytes arrive for longer than
+    /// <paramref name="inactivity"/>, and replaces the response content with the buffered copy so the
+    /// parser reads it without touching the network again.
+    /// </summary>
+    /// <param name="response">The response whose headers have arrived.</param>
+    /// <param name="inactivity">The longest permitted gap between chunks of the body.</param>
+    /// <param name="uri">The redacted request address, for the error message.</param>
+    /// <param name="attempt">The zero-based attempt number, for the error message.</param>
+    /// <param name="cancellationToken">The caller's token; its cancellation is rethrown as cancellation.</param>
+    /// <exception cref="TimeoutException">The body stalled for longer than the inactivity window.</exception>
+    private async Task BufferBodyWithInactivityAsync(
+        HttpResponseMessage response,
+        TimeSpan inactivity,
+        string uri,
+        int attempt,
+        CancellationToken cancellationToken)
+    {
+        System.Net.Http.Headers.HttpContentHeaders headers = response.Content.Headers;
+        using MemoryStream buffer = new();
+        await using (Stream body = await response.Content.ReadAsStreamAsync(cancellationToken))
+        {
+            byte[] chunk = new byte[16 * 1024];
+            while (true)
+            {
+                using CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                readCts.CancelAfter(inactivity);
+                int read;
+                try
+                {
+                    read = await body.ReadAsync(chunk.AsMemory(), readCts.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"[{attempt + 1}/{_config.RetryAttemptLimit}] The response body from '{uri}' stopped arriving for {inactivity.TotalSeconds}s.");
+                }
+
+                if (read == 0) break;
+                buffer.Write(chunk, 0, read);
+            }
+        }
+
+        ByteArrayContent buffered = new(buffer.ToArray());
+        foreach (KeyValuePair<string, IEnumerable<string>> header in headers)
+            buffered.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        HttpContent original = response.Content;
+        response.Content = buffered;
+        original.Dispose();
     }
 
     /// <summary>

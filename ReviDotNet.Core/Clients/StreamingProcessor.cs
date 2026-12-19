@@ -235,6 +235,7 @@ internal class StreamingProcessor
     /// <param name="payload">The payload to be sent to the AI inference service.</param>
     /// <param name="cancellationToken">A cancellation token that can be used to cancel the request.</param>
     /// <returns>An async enumerable that yields streaming text chunks.</returns>
+    /// <param name="inactivityTimeoutSeconds">Overrides the maximum interval without provider data, in seconds.</param>
     public async IAsyncEnumerable<string> ExecuteStreamingRequest(
         string endpoint,
         Dictionary<string, object> payload,
@@ -245,7 +246,13 @@ internal class StreamingProcessor
         try
         {
             await _rateLimiter.EnsureRateLimit(cancellationToken);
-            
+
+            // Read before the protocol transform: the Gemini payload drops "model" (Gemini takes it
+            // from the URL), so reading afterwards credited every Gemini call to the provider's
+            // default model.
+            string modelName = payload.TryGetValue("model", out object? model) && model is string name && !string.IsNullOrWhiteSpace(name)
+                ? name
+                : _config.DefaultModel;
             // Handle protocol-specific payload transformation
             if (_config.Protocol == Protocol.Gemini)
             {
@@ -257,11 +264,8 @@ internal class StreamingProcessor
             {
                 payload = _payloadTransformer.TransformToClaudePayload(payload);
             }
-            
+
             string body = JsonConvert.SerializeObject(payload);
-            string modelName = payload.TryGetValue("model", out object? model) && model is string name && !string.IsNullOrWhiteSpace(name)
-                ? name
-                : _config.DefaultModel;
             int defaultInactivity = _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
             int effectiveInactivity = inactivityTimeoutSeconds ?? defaultInactivity;
             await foreach (string chunk in MakeStreamingRequestAsync(endpoint, body, cancellationToken, effectiveInactivity, modelName))
@@ -279,9 +283,11 @@ internal class StreamingProcessor
     /// Sends a streaming HTTP POST request to the specified API endpoint and processes the Server-Sent Events (SSE) response.
     /// </summary>
     /// <param name="endpoint">The API endpoint to which the request is sent.</param>
-    /// <param name="content">The HTTP request content to be sent in the POST request.</param>
     /// <param name="cancellationToken">A token that can be used to cancel the operation.</param>
     /// <returns>An async enumerable that yields text chunks from the streaming response.</returns>
+    /// <param name="body">The serialized JSON request body.</param>
+    /// <param name="inactivityTimeoutSeconds">Overrides the maximum interval without provider data, in seconds.</param>
+    /// <param name="modelName">The model identifier used for routing and reporting.</param>
     private async IAsyncEnumerable<string> MakeStreamingRequestAsync(
         string endpoint,
         string body,

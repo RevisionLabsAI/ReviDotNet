@@ -27,6 +27,14 @@
         <PackageReference Include="MudBlazor" Version="8.14.0" />
     </ItemGroup>
 
+    <!-- Security pin, not a direct use: OpenIdConnect -> Microsoft.IdentityModel.Tokens 8.x pulls
+         Microsoft.Bcl.Cryptography 10.0.2, vulnerable to GHSA-jhxf-6qff-p2jg (CVE-2026-128145, fixed
+         in 10.0.16). Even IdentityModel 8.25.0 still asks for 10.0.2. Remove once
+         Microsoft.IdentityModel.Tokens depends on >= 10.0.16 itself. -->
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    </ItemGroup>
+
     <ItemGroup>
         <EmbeddedResource Include="RConfigs\**\*" />
     </ItemGroup>
