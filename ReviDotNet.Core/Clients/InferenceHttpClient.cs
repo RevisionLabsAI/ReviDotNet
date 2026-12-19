@@ -5,6 +5,7 @@
 // ===================================================================
 
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using Newtonsoft.Json;
 
@@ -53,7 +54,7 @@ internal class InferenceHttpClient : IDisposable
         await _clientSemaphore.WaitAsync(cancellationToken);
         try
         {
-            await _rateLimiter.EnsureRateLimit();
+            await _rateLimiter.EnsureRateLimit(cancellationToken);
             
             // Handle protocol-specific payload transformation
             if (_config.Protocol == Protocol.Gemini)
@@ -69,7 +70,8 @@ internal class InferenceHttpClient : IDisposable
             
             string body = JsonConvert.SerializeObject(payload);
             string modelName = ModelNameOf(payload);
-            return await MakeRequestAsync(endpoint, body, cancellationToken, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds, modelName);
+            int defaultInactivity = _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
+            return await MakeRequestAsync(endpoint, body, cancellationToken, inactivityTimeoutSeconds ?? defaultInactivity, modelName);
         }
         finally
         {
@@ -98,8 +100,10 @@ internal class InferenceHttpClient : IDisposable
     {
         modelName ??= _config.DefaultModel;
         int attempt = 0;
-        HttpResponseMessage? response = null;
-        TimeSpan inactivity = TimeSpan.FromSeconds(Math.Max(1, inactivityTimeoutSeconds ?? _config.InactivityTimeoutSeconds));
+        int defaultInactivity = _config.TimeoutSeconds > 0 ? _config.TimeoutSeconds : _config.InactivityTimeoutSeconds;
+        TimeSpan inactivity = TimeSpan.FromSeconds(Math.Max(1, inactivityTimeoutSeconds ?? defaultInactivity));
+        // Allow slower response bodies while still preventing half-closed chunked responses from hanging forever.
+        TimeSpan bodyReadTimeout = TimeSpan.FromSeconds(Math.Max(inactivity.TotalSeconds * 2, inactivity.TotalSeconds + 2));
         // Used only for logging/diagnostics below, never for the actual request (that uses `endpoint`).
         // Redact defensively: the Gemini key now travels in a header rather than the URL, but any
         // secret-bearing query parameter must still never reach a log sink.
@@ -107,84 +111,95 @@ internal class InferenceHttpClient : IDisposable
 
         while (true)
         {
-            HttpRequestMessage? request = null;
             try
             {
                 // Build request and content fresh each attempt to avoid disposed content reuse
-                request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                using HttpRequestMessage request = new(HttpMethod.Post, endpoint)
                 {
-                    Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
                 };
 
-                using CancellationTokenSource sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                Task<HttpResponseMessage> sendTask = _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, sendCts.Token);
-                Task delayTask = Task.Delay(inactivity, cancellationToken);
-                Task completed = await Task.WhenAny(sendTask, delayTask);
-                if (completed == delayTask)
+                HttpResponseMessage response;
+                using (CancellationTokenSource sendCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
-                    if (cancellationToken.IsCancellationRequested)
-                        throw new OperationCanceledException(cancellationToken);
-                    sendCts.Cancel();
-                    throw new TimeoutException($"[{attempt + 1}/{_config.RetryAttemptLimit}] Did not receive response headers from '{uri}' within {inactivity.TotalSeconds}s.");
-                }
-                response = await sendTask;
-
-                if (!response.IsSuccessStatusCode)
-                {
-                    string responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
-                    // The provider's own error code decides, not the status alone: a billing failure
-                    // arrives as 429 and would otherwise be retried as if it were a rate limit.
-                    InferenceFailure failure = InferenceErrorClassifier.Classify(response.StatusCode, responseContent);
-                    if (!failure.IsRetryable || attempt >= _config.RetryAttemptLimit)
+                    sendCts.CancelAfter(inactivity);
+                    Task<HttpResponseMessage> sendTask = _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, sendCts.Token);
+                    try
                     {
-                        string msg = $"[{attempt + 1}] API request failed: {response.ReasonPhrase} ({(int)response.StatusCode}) from '{uri}'. Classified {failure}. Body: '{responseContent}'";
-                        Util.Log(msg);
-                        await Util.DumpLog(msg + $"\nResponse:\n'''\n{JsonConvert.SerializeObject(response, Formatting.Indented)}\n'''\n", "ic-api-failure");
-                        InferenceProviderMonitor.ReportFailure(_config.ProviderName, modelName, failure, streaming: false);
-                        throw new InferenceProviderException(_config.ProviderName, failure, msg);
+                        response = await sendTask.WaitAsync(sendCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _ = sendTask.ContinueWith(
+                            static t => t.Result.Dispose(),
+                            CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnRanToCompletion,
+                            TaskScheduler.Default);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw new TimeoutException($"[{attempt + 1}/{_config.RetryAttemptLimit}] Did not receive response headers from '{uri}' within {inactivity.TotalSeconds}s.");
+                    }
+                }
+
+                using (response)
+                {
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string responseContent = await ReadErrorBodyAsync(response, inactivity, uri, cancellationToken);
+                        // The provider's own error code decides, not the status alone: a billing failure
+                        // arrives as 429 and would otherwise be retried as if it were a rate limit.
+                        InferenceFailure failure = InferenceErrorClassifier.Classify(response.StatusCode, responseContent);
+                        if (!failure.IsRetryable || attempt >= _config.RetryAttemptLimit)
+                        {
+                            string msg = $"[{attempt + 1}] API request failed: {response.ReasonPhrase} ({(int)response.StatusCode}) from '{uri}'. Classified {failure}. Body: '{responseContent}'";
+                            Util.Log(msg);
+                            if (Util.IsDumpEnabled)
+                                await Util.DumpLog(msg + $"\nResponse:\n'''\n{JsonConvert.SerializeObject(response, Formatting.Indented)}\n'''\n", "ic-api-failure");
+                            InferenceProviderMonitor.ReportFailure(_config.ProviderName, modelName, failure, streaming: false);
+                            throw new InferenceProviderException(_config.ProviderName, failure, msg);
+                        }
+
+                        double delaySeconds = RetryDelaySeconds(attempt, response);
+                        string retryMsg = $"[{attempt + 1}] Non-success response from '{uri}' ({failure}), retrying in {delaySeconds:0.##}s: {response.ReasonPhrase} ({(int)response.StatusCode})";
+                        Util.Log(retryMsg);
+                        await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
+                        attempt++;
+                        continue; // retry
                     }
 
-                    double delaySeconds = RetryDelaySeconds(attempt, response);
-                    string retryMsg = $"[{attempt + 1}] Non-success response from '{uri}' ({failure}), retrying in {delaySeconds}s: {response.ReasonPhrase} ({(int)response.StatusCode})";
-                    Util.Log(retryMsg);
-                    await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
-                    attempt++;
-                    response.Dispose();
-                    continue; // retry
+                    // Success -> read body with bounded body-read timeout so half-closed chunked streams cannot hang forever
+                    Dictionary<string, string> result = await ProcessHttpResponseAsync(response, bodyReadTimeout, uri, cancellationToken);
+                    InferenceProviderMonitor.ReportSuccess(_config.ProviderName, modelName, streaming: false);
+                    return result;
                 }
-
-                // Success -> process body without inactivity watchdog (slow bodies are allowed)
-                        Dictionary<string, string> result = await ProcessHttpResponseAsync(response, cancellationToken);
-                response.Dispose();
-                InferenceProviderMonitor.ReportSuccess(_config.ProviderName, modelName, streaming: false);
-                return result;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                response?.Dispose();
-                request?.Dispose();
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException || ex is TimeoutException)
+            catch (Exception ex) when (ex is HttpRequestException || ex is TimeoutException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
             {
-                response?.Dispose();
-                request?.Dispose();
+                Exception effectiveEx = ex is OperationCanceledException
+                    ? new TimeoutException($"[{attempt + 1}/{_config.RetryAttemptLimit}] Request to '{uri}' timed out.", ex)
+                    : ex;
 
                 if (attempt >= _config.RetryAttemptLimit)
                 {
-                    string msg = $"[{attempt + 1}] Request to '{uri}' failed: {ex.Message}";
+                    string msg = $"[{attempt + 1}] Request to '{uri}' failed: {effectiveEx.Message}";
                     Util.Log(msg);
-                    throw;
+                    InferenceProviderMonitor.ReportFailure(
+                        _config.ProviderName,
+                        modelName,
+                        new InferenceFailure(InferenceFailureKind.Transient, 0, effectiveEx.GetType().Name, effectiveEx.Message),
+                        streaming: false);
+                    if (ReferenceEquals(effectiveEx, ex))
+                        throw;
+                    throw effectiveEx;
                 }
-                double delaySeconds = _config.RetryInitialDelaySeconds * Math.Pow(2, attempt);
-                Util.Log($"[{attempt + 1}] Transient exception contacting '{uri}', retrying in {delaySeconds}s: {ex.Message}");
+                double delaySeconds = ApplyJitter(_config.RetryInitialDelaySeconds * Math.Pow(2, attempt));
+                Util.Log($"[{attempt + 1}] Transient exception contacting '{uri}', retrying in {delaySeconds:0.##}s: {effectiveEx.Message}");
                 await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
                 attempt++;
                 continue;
-            }
-            finally
-            {
-                // Do not dispose response on success until content has been read above
             }
         }
     }
@@ -211,7 +226,7 @@ internal class InferenceHttpClient : IDisposable
     /// <returns>The delay in seconds.</returns>
     private double RetryDelaySeconds(int attempt, HttpResponseMessage response)
     {
-        double backoff = _config.RetryInitialDelaySeconds * Math.Pow(2, attempt);
+        double backoff = ApplyJitter(_config.RetryInitialDelaySeconds * Math.Pow(2, attempt));
         System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter = response.Headers.RetryAfter;
         double? advised = retryAfter?.Delta?.TotalSeconds
             ?? (retryAfter?.Date is { } date ? (date - DateTimeOffset.UtcNow).TotalSeconds : null);
@@ -219,14 +234,62 @@ internal class InferenceHttpClient : IDisposable
         return advised is > 0 and <= 120 ? Math.Max(advised.Value, backoff) : backoff;
     }
 
+    internal static double ApplyJitter(double delaySeconds)
+    {
+        if (delaySeconds <= 0)
+            return 0;
+        double factor = 0.75 + (Random.Shared.NextDouble() * 0.5);
+        return delaySeconds * factor;
+    }
+
+    private static async Task<string> ReadErrorBodyAsync(
+        HttpResponseMessage response,
+        TimeSpan timeout,
+        string uri,
+        CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource bodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        bodyCts.CancelAfter(timeout);
+        try
+        {
+            return await response.Content.ReadAsStringAsync(bodyCts.Token).WaitAsync(bodyCts.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Timed out reading error response body from '{uri}' after {timeout.TotalSeconds}s.");
+        }
+    }
+
     /// <summary>
     /// Processes the HTTP response and extracts the required information.
     /// </summary>
     /// <param name="response">The HTTP response returned by the server.</param>
+    /// <param name="bodyReadTimeout">Maximum duration allowed to finish reading the response body.</param>
+    /// <param name="uri">Redacted request URI for diagnostic messages.</param>
+    /// <param name="cancellationToken">Caller cancellation token.</param>
     /// <returns>A dictionary containing the extracted information from the response.</returns>
-    private async Task<Dictionary<string, string>> ProcessHttpResponseAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    private async Task<Dictionary<string, string>> ProcessHttpResponseAsync(
+        HttpResponseMessage response,
+        TimeSpan bodyReadTimeout,
+        string uri,
+        CancellationToken cancellationToken)
     {
-        Dictionary<string, JsonElement>? data = await response.Content.ReadFromJsonAsync<Dictionary<string, JsonElement>>(cancellationToken: cancellationToken);
+        Dictionary<string, JsonElement>? data;
+        using (CancellationTokenSource bodyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            bodyCts.CancelAfter(bodyReadTimeout);
+            try
+            {
+                data = await response.Content
+                    .ReadFromJsonAsync<Dictionary<string, JsonElement>>(cancellationToken: bodyCts.Token)
+                    .WaitAsync(bodyCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new TimeoutException($"Timed out reading response body from '{uri}' after {bodyReadTimeout.TotalSeconds}s.");
+            }
+        }
         
         if (data == null)
             throw new Exception($"ProcessHttpResponse: Invalid response (data null):\n'''\n{JsonConvert.SerializeObject(response, Formatting.Indented)}\n'''\n");
@@ -275,9 +338,27 @@ internal class InferenceHttpClient : IDisposable
                     content.TryGetProperty("parts", out JsonElement parts) &&
                     parts.ValueKind == JsonValueKind.Array && parts.GetArrayLength() > 0)
                 {
-                    JsonElement firstPart = parts[0];
-                    if (firstPart.TryGetProperty("text", out JsonElement textElement))
-                        result.Add("text", textElement.GetString() ?? "");
+                    StringBuilder textBuilder = new();
+                    StringBuilder thinkingBuilder = new();
+                    foreach (JsonElement part in parts.EnumerateArray())
+                    {
+                        if (part.ValueKind != JsonValueKind.Object)
+                            continue;
+                        bool isThought = part.TryGetProperty("thought", out JsonElement thoughtElem) &&
+                                         thoughtElem.ValueKind == JsonValueKind.True;
+                        if (part.TryGetProperty("text", out JsonElement textElement))
+                        {
+                            string partText = textElement.GetString() ?? "";
+                            if (isThought)
+                                thinkingBuilder.Append(partText);
+                            else
+                                textBuilder.Append(partText);
+                        }
+                    }
+                    if (textBuilder.Length > 0)
+                        result["text"] = textBuilder.ToString();
+                    if (thinkingBuilder.Length > 0)
+                        result["thinking"] = thinkingBuilder.ToString();
                 }
                 if (firstCandidate.TryGetProperty("finishReason", out JsonElement finishReason))
                     result.Add("finish_reason", finishReason.GetString() ?? string.Empty);

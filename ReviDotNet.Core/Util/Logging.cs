@@ -21,8 +21,35 @@ namespace Revi;
 public static partial class Util
 {
 	private static readonly object LogLock = new object();
-	private static readonly SemaphoreSlim DumpLogSemaphore = new SemaphoreSlim(1, 1);
+	private static long _dumpLogSequence;
 	private static readonly DateTime SessionTime = DateTime.Now;
+
+	/// <summary>
+	/// Optional explicit override controlling whether diagnostic payload/response dumps are enabled.
+	/// When null, <see cref="IsDumpEnabled"/> defers to the registered <see cref="ReviLogger"/> configuration
+	/// (defaulting to <see langword="false"/>).
+	/// </summary>
+	public static bool? DumpLogEnabled { get; set; }
+
+	/// <summary>
+	/// Whether diagnostic payload formatting and <see cref="DumpLog(string?, string)"/> are currently enabled.
+	/// Avoids unconditional indented JSON serialization on every inference call when dumping is off.
+	/// </summary>
+	public static bool IsDumpEnabled
+	{
+		get
+		{
+			if (DumpLogEnabled.HasValue)
+				return DumpLogEnabled.Value;
+			if (ReviServiceLocator.TryGetLogger(out IReviLogger? logger) && logger != null)
+			{
+				if (logger is ReviLogger reviLogger)
+					return reviLogger.IsDumpEnabled;
+				return false;
+			}
+			return false;
+		}
+	}
 
 	public static void LogBuild(StringBuilder sb, string text)
 	{
@@ -111,58 +138,34 @@ public static partial class Util
 			return;
 		}
 
-		await DumpLogSemaphore.WaitAsync();
-
 		try 
 		{
 			// Capture stack trace
 			var stackTrace = EnhancedStackTrace.Current(); //new StackTrace(true);
 			string stackTraceString = $"Stack Trace:\n{stackTrace}";
 
-			// Prepend stack trace to the text
-			textToDump = stackTraceString + "\n\n" + textToDump;
+			// Prepend stack trace to the text and scrub secrets before touching disk
+			textToDump = RedactSecrets(stackTraceString + "\n\n" + textToDump);
 			
-			var homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-			var fileSuffix = "_1";
-			var counter = 2;
-			
-			string fileName;
-			string fullFilePath;
-
+			string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 			string folder = $"session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}";
-			
-			do
-			{
-				// Formatting the filename
-				fileName = $"{fileNamePrefix}{fileSuffix}.txt";
-				
-				// Create the file path
-				fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
-				
-				fileSuffix = "_" + counter++;
-				
-				if (counter > 100000)
-				{
-					throw new Exception("Util.LogDump: Too many duplicate file names detected! Failing out...");
-				}
-			}
-			while (File.Exists(fullFilePath));
+			long seq = Interlocked.Increment(ref _dumpLogSequence);
+			string uniqueSuffix = Guid.NewGuid().ToString("N")[..8];
+			string fileName = $"{fileNamePrefix}_{seq}_{uniqueSuffix}.txt";
+			string fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
 
 			// Ensure that the directory exists
-			Directory.CreateDirectory(Path.GetDirectoryName(fullFilePath));
+			string? dir = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(dir))
+				Directory.CreateDirectory(dir);
 
 			// Writing text to the file
 			await File.WriteAllTextAsync(fullFilePath, textToDump);
-			//Log($"Util.LogDump: Saved {fileName}");
 		}
 		catch (Exception ex)
 		{
 			Log($"DumpLog failed! {ex.Message}");
 			throw;
-		}
-		finally
-		{
-			DumpLogSemaphore.Release();
 		}
 	}
 
@@ -177,38 +180,31 @@ public static partial class Util
 		if (imageBytes == null || imageBytes.Length == 0)
 			return;
 
-		await DumpLogSemaphore.WaitAsync();
+		if (ReviServiceLocator.TryGetLogger(out IReviLogger? logger) && logger != null)
+		{
+			await logger.DumpImage(imageBytes, fileNamePrefix, extension);
+			return;
+		}
+
 		try
 		{
-			var homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-			var fileSuffix = "_1";
-			var counter = 2;
-			string fileName;
-			string fullFilePath;
+			string homeFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 			string folder = $"session_{SessionTime:yyyy-MMM-dd_HH-mm-ss}";
 			string safeExt = string.IsNullOrWhiteSpace(extension) ? "png" : extension.TrimStart('.');
+			long seq = Interlocked.Increment(ref _dumpLogSequence);
+			string uniqueSuffix = Guid.NewGuid().ToString("N")[..8];
+			string fileName = $"{fileNamePrefix}_{seq}_{uniqueSuffix}.{safeExt}";
+			string fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
 
-			do
-			{
-				fileName = $"{fileNamePrefix}{fileSuffix}.{safeExt}";
-				fullFilePath = Path.Combine(homeFolder, "ResenLogs", folder, fileName);
-				fileSuffix = "_" + counter++;
-				if (counter > 1000)
-					throw new Exception("Util.DumpImage: Too many duplicate file names detected! Failing out...");
-			}
-			while (File.Exists(fullFilePath));
-
-			Directory.CreateDirectory(Path.GetDirectoryName(fullFilePath));
+			string? dir = Path.GetDirectoryName(fullFilePath);
+			if (!string.IsNullOrEmpty(dir))
+				Directory.CreateDirectory(dir);
 			await File.WriteAllBytesAsync(fullFilePath, imageBytes);
 		}
 		catch (Exception ex)
 		{
 			Log($"DumpImage failed! {ex.Message}");
 			throw;
-		}
-		finally
-		{
-			DumpLogSemaphore.Release();
 		}
 	}
 

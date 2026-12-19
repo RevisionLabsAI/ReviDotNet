@@ -39,7 +39,14 @@ public class Rlog
 	public readonly string? Member;
 	public readonly int? Line;
 
-	public readonly StringBuilder? Builder;
+	/// <summary>Maximum characters accumulated in an ancestor <see cref="Builder"/> before further child appends are truncated.</summary>
+	public const int MaxBuilderChars = 64 * 1024;
+
+	private StringBuilder? _builder;
+	private bool _builderTruncated;
+
+	/// <summary>Accumulated child messages when used as a parent log; lazily allocated and capped at <see cref="MaxBuilderChars"/>.</summary>
+	public StringBuilder? Builder => _builder;
 	
 
 	// Constructor
@@ -107,8 +114,30 @@ public class Rlog
 		File = file;
 		Member = member;
 		Line = line;
-		
-		Builder = new StringBuilder();
+	}
+
+	/// <summary>
+	/// Appends a child log message into this record's lazily allocated <see cref="Builder"/>,
+	/// stopping once <see cref="MaxBuilderChars"/> is reached so long-lived ancestor logs stay bounded.
+	/// </summary>
+	internal void AppendChildMessage(string message)
+	{
+		if (_builderTruncated)
+			return;
+
+		_builder ??= new StringBuilder();
+		if (_builder.Length + message.Length + Environment.NewLine.Length > MaxBuilderChars)
+		{
+			int remaining = Math.Max(0, MaxBuilderChars - _builder.Length);
+			if (remaining > 0)
+				_builder.Append(message.AsSpan(0, Math.Min(remaining, message.Length)));
+			_builder.AppendLine();
+			_builder.AppendLine("… [log buffer truncated]");
+			_builderTruncated = true;
+			return;
+		}
+
+		_builder.AppendLine(message);
 	}
 
 	public async Task Dump(string? fileNamePrefix = null)

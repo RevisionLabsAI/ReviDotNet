@@ -183,11 +183,13 @@ public class PayloadTransformer
                 .Select(m =>
                 {
                     var parts = new List<object>();
-                    if (!string.IsNullOrEmpty(m.Content))
+                    if (!string.IsNullOrWhiteSpace(m.Content))
                         parts.Add(new { text = m.Content });
                     if (m.Images != null)
                         foreach (var img in m.Images)
                             parts.Add(new { inlineData = new { mimeType = img.MediaType, data = img.Base64 } });
+                    if (parts.Count == 0)
+                        parts.Add(new { text = "(empty)" });
                     return new
                     {
                         role = string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "model" : m.Role.ToLower(),
@@ -348,7 +350,7 @@ public class PayloadTransformer
                     continue;
                 string role = string.Equals(m.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
                 var contentBlocks = new List<object>();
-                if (!string.IsNullOrEmpty(m.Content))
+                if (!string.IsNullOrWhiteSpace(m.Content))
                     contentBlocks.Add(new Dictionary<string, object> { { "type", "text" }, { "text", m.Content } });
                 if (m.Images != null)
                     foreach (var img in m.Images)
@@ -357,6 +359,8 @@ public class PayloadTransformer
                             { "type", "image" },
                             { "source", new Dictionary<string, object> { { "type", "base64" }, { "media_type", img.MediaType }, { "data", img.Base64 } } }
                         });
+                if (contentBlocks.Count == 0)
+                    contentBlocks.Add(new Dictionary<string, object> { { "type", "text" }, { "text", "(empty)" } });
                 conv.Add(new Dictionary<string, object>
                 {
                     { "role", role },

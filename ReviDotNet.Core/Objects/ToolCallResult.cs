@@ -23,6 +23,12 @@ public class ToolCallResult
     /// <summary>Error message when Failed is true.</summary>
     public string? ErrorMessage { get; set; }
 
+    /// <summary>
+    /// USD cost incurred by executing this tool (e.g. a nested sub-agent run via <c>invoke_agent</c>).
+    /// Propagated back into the parent <see cref="AgentRunner"/>'s state and run cost accounting.
+    /// </summary>
+    public decimal Cost { get; set; }
+
     /// <summary>The opening marker of a tool result delivered as data.</summary>
     /// <param name="mark">The run's marker value.</param>
     /// <returns>The marker line.</returns>

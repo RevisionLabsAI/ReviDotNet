@@ -69,9 +69,16 @@ public static class RepetitionDetector
         if (string.IsNullOrEmpty(text) || text.Length < Math.Max(MinOutputChars, minSpan))
             return false;
 
+        // Slice the trailing raw tail (2 * MaxWindow) before normalizing whitespace so per-call cost
+        // stays O(1) bounded even on very long streaming outputs instead of normalizing the full prefix.
+        int rawTailLimit = 2 * MaxWindow;
+        ReadOnlySpan<char> rawTail = text.Length > rawTailLimit
+            ? text.AsSpan(text.Length - rawTailLimit)
+            : text.AsSpan();
+
         // Normalize whitespace so "unit\nunit\nunit" and "unit unit unit" loop-detect identically, and a
         // loop that drifts only in padding still forms an exact period.
-        string normalized = NormalizeWhitespace(text);
+        string normalized = NormalizeWhitespace(rawTail);
         if (normalized.Length < Math.Max(MinOutputChars, minSpan))
             return false;
 
@@ -104,7 +111,7 @@ public static class RepetitionDetector
     }
 
     /// <summary>Collapses whitespace runs to single spaces (loops that drift only in padding still match).</summary>
-    private static string NormalizeWhitespace(string text)
+    private static string NormalizeWhitespace(ReadOnlySpan<char> text)
     {
         System.Text.StringBuilder sb = new(text.Length);
         bool inWs = false;

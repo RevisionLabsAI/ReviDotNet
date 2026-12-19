@@ -25,6 +25,12 @@ public class RlogConfiguration
     // Recommended: enabled in Development, disabled in Production.
     public bool ResolveLegacyTypeFromStack { get; set; } = false;
 
+    /// <summary>
+    /// When true, diagnostic dump helpers (such as full indented inference payload/response dumps) are enabled.
+    /// Defaults to false so production workloads never pay unconditional JSON serialization or disk dump overhead.
+    /// </summary>
+    public bool EnableDumpLog { get; set; } = false;
+
     public RlogLevelConfiguration Debug { get; set; } = new() { ConsolePrint = false };
     public RlogLevelConfiguration Info { get; set; } = new() { ConsolePrint = true };
     public RlogLevelConfiguration Warning { get; set; } = new() { ConsolePrint = true };

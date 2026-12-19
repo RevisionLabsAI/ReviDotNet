@@ -4,17 +4,24 @@
 //  See LICENSE.txt in the project root for full license information.
 // ===================================================================
 
+using System.Diagnostics;
+
 namespace Revi;
 
 internal class RateLimiter : IDisposable
 {
     private readonly int _delayBetweenRequestsMs;
-    private DateTime _lastRequestTime = DateTime.MinValue;
+    private readonly long _minimumDelayTicks;
+    private long _lastScheduledTimestamp;
+    private bool _hasExecuted;
     private readonly object _lock = new();
 
     public RateLimiter(int delayBetweenRequestsMs)
     {
         _delayBetweenRequestsMs = delayBetweenRequestsMs;
+        _minimumDelayTicks = delayBetweenRequestsMs > 0
+            ? (long)(delayBetweenRequestsMs * (Stopwatch.Frequency / 1000.0))
+            : 0;
     }
 
     public async Task EnsureRateLimit(CancellationToken token = default)
@@ -22,23 +29,33 @@ internal class RateLimiter : IDisposable
         if (_delayBetweenRequestsMs <= 0)
             return;
 
+        token.ThrowIfCancellationRequested();
+
         TimeSpan delayNeeded;
-        
+
         lock (_lock)
         {
-            var timeSinceLastRequest = DateTime.UtcNow - _lastRequestTime;
-            var minimumDelay = TimeSpan.FromMilliseconds(_delayBetweenRequestsMs);
-            
-            if (timeSinceLastRequest < minimumDelay)
+            long now = Stopwatch.GetTimestamp();
+            if (!_hasExecuted)
             {
-                delayNeeded = minimumDelay - timeSinceLastRequest;
+                _hasExecuted = true;
+                _lastScheduledTimestamp = now;
+                delayNeeded = TimeSpan.Zero;
             }
             else
             {
-                delayNeeded = TimeSpan.Zero;
+                long earliestNext = _lastScheduledTimestamp + _minimumDelayTicks;
+                if (now < earliestNext)
+                {
+                    delayNeeded = Stopwatch.GetElapsedTime(now, earliestNext);
+                    _lastScheduledTimestamp = earliestNext;
+                }
+                else
+                {
+                    delayNeeded = TimeSpan.Zero;
+                    _lastScheduledTimestamp = now;
+                }
             }
-            
-            _lastRequestTime = DateTime.UtcNow + delayNeeded;
         }
 
         if (delayNeeded > TimeSpan.Zero)
@@ -46,6 +63,7 @@ internal class RateLimiter : IDisposable
             await Task.Delay(delayNeeded, token);
         }
     }
+
     public void Dispose()
     {
     }

@@ -32,11 +32,11 @@ public class EmbedClient : IDisposable
     private readonly Protocol _protocol;
     
     private readonly SemaphoreSlim _clientSemaphore;
-    private static DateTime _lastExecutionTime;
-
-    private readonly int _delayBetweenRequestsMs;
+    private readonly RateLimiter _rateLimiter;
+    private readonly int _timeoutSeconds;
     private readonly int _retryAttemptLimit;
     private readonly int _retryInitialDelaySeconds;
+    private int _disposed;
     #endregion
     
 
@@ -71,11 +71,11 @@ public class EmbedClient : IDisposable
         HttpClient? httpClientOverride = null)
     {
         // Rate Limiting
-        _delayBetweenRequestsMs = delayBetweenRequestsMs;
+        _timeoutSeconds = timeoutSeconds > 0 ? timeoutSeconds : 100;
         _retryAttemptLimit = retryAttemptLimit;
         _retryInitialDelaySeconds = retryInitialDelaySeconds;
 
-        _lastExecutionTime = DateTime.MinValue;
+        _rateLimiter = new RateLimiter(delayBetweenRequestsMs);
         _clientSemaphore = new SemaphoreSlim(simultaneousRequests);
         
         // API Key
@@ -87,31 +87,42 @@ public class EmbedClient : IDisposable
         
         // HTTP Client Setup
         _protocol = protocol;
-        apiUrl = apiUrl.TrimEnd('/');
-        
-        if (apiUrl.EndsWith("/v1/embeddings"))
+        string trimmedUrl = apiUrl.TrimEnd('/');
+        if (trimmedUrl.EndsWith("/v1/embeddings", StringComparison.OrdinalIgnoreCase))
             throw new Exception("Please remove /v1/embeddings from the end of API URL");
+
+        // Keep trailing '/' so BaseAddress preserves any sub-path when resolving relative endpoints.
+        string baseUrl = trimmedUrl + "/";
         
-        // Use provided HttpClient if available (for testing), otherwise create a new one
-        _client = httpClientOverride ?? new HttpClient { BaseAddress = new Uri(apiUrl) };
+        // Use provided HttpClient if available (for testing), otherwise create a new one with connection rotation
+        _client = httpClientOverride ?? new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        }) { BaseAddress = new Uri(baseUrl) };
         if (_client.BaseAddress is null)
         {
-            _client.BaseAddress = new Uri(apiUrl);
+            _client.BaseAddress = new Uri(baseUrl);
         }
         
-        _client.DefaultRequestHeaders.Add("Accept", "application/json");
+        if (!_client.DefaultRequestHeaders.Contains("Accept"))
+            _client.DefaultRequestHeaders.Add("Accept", "application/json");
         
         if (_useApiKey)
         {
             if (_protocol == Protocol.Gemini)
+            {
                 // Gemini (Google Generative Language API) authenticates via the x-goog-api-key
                 // header, keeping the key out of the request URL where it could otherwise leak.
-                _client.DefaultRequestHeaders.Add("x-goog-api-key", _apiKey);
-            else
+                if (!_client.DefaultRequestHeaders.Contains("x-goog-api-key"))
+                    _client.DefaultRequestHeaders.Add("x-goog-api-key", _apiKey);
+            }
+            else if (!_client.DefaultRequestHeaders.Contains("Authorization"))
+            {
                 _client.DefaultRequestHeaders.Add("Authorization", $"Bearer {_apiKey}");
+            }
         }
         
-        _client.Timeout = TimeSpan.FromSeconds(timeoutSeconds);
+        _client.Timeout = Timeout.InfiniteTimeSpan;
     }
     #endregion
 
@@ -122,11 +133,16 @@ public class EmbedClient : IDisposable
     
     #region Supporting Functions
     /// <summary>
-    /// Disposes the HttpClient instance.
+    /// Disposes the HttpClient and internal synchronization primitives. Safe to call more than once.
     /// </summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _client.Dispose();
+        _clientSemaphore.Dispose();
+        _rateLimiter.Dispose();
     }
 
     /// <summary>
@@ -151,38 +167,18 @@ public class EmbedClient : IDisposable
     }
 
     /// <summary>
-    /// Ensures that the rate limit between requests is met before making a request.
-    /// </summary>
-    /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task EnsureRateLimit()
-    {
-        var elapsed = DateTime.Now - _lastExecutionTime;
-        if (elapsed.TotalMilliseconds < _delayBetweenRequestsMs)
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(_delayBetweenRequestsMs) - elapsed);
-        }
-        _lastExecutionTime = DateTime.Now;
-    }
-
-    /// <summary>
-    /// Processes the HTTP response and extracts embedding data.
+    /// Processes the HTTP response and extracts embedding data asynchronously.
     /// </summary>
     /// <param name="response">The HTTP response returned by the server.</param>
+    /// <param name="cancellationToken">Cancellation token for reading the response body.</param>
     /// <returns>An EmbeddingResponse object containing the embedding vectors.</returns>
-    private EmbeddingResponse ProcessHttpResponse(HttpResponseMessage response)
+    private async Task<EmbeddingResponse> ProcessHttpResponseAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
-        var data = response.Content.ReadFromJsonAsync<Dictionary<string, JsonElement>>().Result;
-        Util.Log($"Response: {System.Text.Json.JsonSerializer.Serialize(data)}");
+        Dictionary<string, JsonElement>? data = await response.Content
+            .ReadFromJsonAsync<Dictionary<string, JsonElement>>(cancellationToken: cancellationToken);
         
         if (data == null)
             throw new Exception("Invalid server response: null data");
-
-        var embeddingResponse = new EmbeddingResponse
-        {
-            Data = new List<EmbeddingData>(),
-            Inputs = new List<string>(),
-            Usage = new Dictionary<string, int>()
-        };
 
         // Handle different protocol response formats
         switch (_protocol)
@@ -289,51 +285,92 @@ public class EmbedClient : IDisposable
     }
     
     /// <summary>
-    /// Makes an asynchronous HTTP POST request with the provided content to the API.
+    /// Makes an asynchronous HTTP POST request with the provided JSON body to the API.
     /// </summary>
-    /// <param name="content">The HTTP content to send with the request.</param>
+    /// <param name="endpoint">The relative endpoint path to post to.</param>
+    /// <param name="body">The serialized JSON request body (re-wrapped in fresh StringContent per attempt).</param>
+    /// <param name="timeout">Per-attempt timeout duration.</param>
+    /// <param name="retryAttemptLimitOverride">Optional per-model override for maximum retry attempts.</param>
     /// <param name="cancellationToken">A token to cancel the request.</param>
     /// <returns>An EmbeddingResponse containing the embedding vectors from the API.</returns>
     private async Task<EmbeddingResponse> MakeRequestAsync(
         string endpoint,
-        StringContent content,
+        string body,
+        TimeSpan timeout,
         int? retryAttemptLimitOverride,
         CancellationToken cancellationToken)
     {
-        int retryAttempt = 0; // Counter for the current attempt number
-        int retryLimit = retryAttemptLimitOverride ?? _retryAttemptLimit; // per-model override or provider default
+        int retryAttempt = 0;
+        int retryLimit = retryAttemptLimitOverride ?? _retryAttemptLimit;
 
-        HttpResponseMessage response = await _client.PostAsync(endpoint, content, cancellationToken);
-
-        // We got an unsuccessful response back... try again?
-        while (!response.IsSuccessStatusCode)
+        while (true)
         {
-            // Get the error message
-            var errorMessage = await response.Content.ReadAsStringAsync(cancellationToken);
-
-            // End if we're at our retry attempt limit
-            if (retryAttempt >= retryLimit)
+            using HttpRequestMessage request = new(HttpMethod.Post, endpoint)
             {
-                throw new Exception(
-                    $"API request failed after {retryAttempt} retries: " +
-                    $"{response.StatusCode} {response.ReasonPhrase}. Details: {errorMessage}");
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            };
+
+            using CancellationTokenSource requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            requestCts.CancelAfter(timeout);
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await _client.SendAsync(request, requestCts.Token);
             }
-            
-            // Calculate the delay using exponential back-off
-            double delaySeconds = _retryInitialDelaySeconds * Math.Pow(2, retryAttempt);
-            Util.Log($"API request failed: {response.StatusCode}: {errorMessage}\nTrying again in {delaySeconds} seconds.");
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is HttpRequestException || ex is TimeoutException || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+            {
+                Exception effectiveEx = ex is OperationCanceledException
+                    ? new TimeoutException($"Embedding request to '{endpoint}' timed out after {timeout.TotalSeconds}s.", ex)
+                    : ex;
 
-            // Delay the next attempt
-            await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
-            
-            // Increase retry attempt
-            retryAttempt++;
+                if (retryAttempt >= retryLimit)
+                {
+                    if (ReferenceEquals(effectiveEx, ex))
+                        throw;
+                    throw effectiveEx;
+                }
 
-            // Try again
-            response = await _client.PostAsync(endpoint, content, cancellationToken);
+                double delaySeconds = InferenceHttpClient.ApplyJitter(_retryInitialDelaySeconds * Math.Pow(2, retryAttempt));
+                Util.Log($"Embedding API request failed ({effectiveEx.Message}). Retrying in {delaySeconds:0.##} seconds.");
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
+                retryAttempt++;
+                continue;
+            }
+
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    try
+                    {
+                        return await ProcessHttpResponseAsync(response, requestCts.Token);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException($"Timed out reading embedding response body from '{endpoint}' after {timeout.TotalSeconds}s.");
+                    }
+                }
+
+                string errorMessage = await response.Content.ReadAsStringAsync(requestCts.Token);
+
+                if (retryAttempt >= retryLimit)
+                {
+                    throw new Exception(
+                        $"API request failed after {retryAttempt} retries: " +
+                        $"{response.StatusCode} {response.ReasonPhrase}. Details: {errorMessage}");
+                }
+
+                double delaySeconds = InferenceHttpClient.ApplyJitter(_retryInitialDelaySeconds * Math.Pow(2, retryAttempt));
+                Util.Log($"API request failed: {response.StatusCode}: {errorMessage}\nTrying again in {delaySeconds:0.##} seconds.");
+                await Task.Delay(TimeSpan.FromSeconds(delaySeconds), cancellationToken);
+                retryAttempt++;
+            }
         }
-
-        return ProcessHttpResponse(response);
     }
 
     /// <summary>
@@ -353,20 +390,10 @@ public class EmbedClient : IDisposable
         await _clientSemaphore.WaitAsync(cancellationToken);
         try
         {
-            await EnsureRateLimit();
-            var content = new StringContent(JsonConvert.SerializeObject(payload), System.Text.Encoding.UTF8,
-                "application/json");
-
-            // Per-model timeout override is enforced with a linked CTS so we don't mutate the shared
-            // HttpClient.Timeout. Note the provider-level HttpClient.Timeout still acts as an upper bound.
-            if (timeoutSecondsOverride is > 0)
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSecondsOverride.Value));
-                return await MakeRequestAsync(endpoint, content, retryAttemptLimitOverride, timeoutCts.Token);
-            }
-
-            return await MakeRequestAsync(endpoint, content, retryAttemptLimitOverride, cancellationToken);
+            await _rateLimiter.EnsureRateLimit(cancellationToken);
+            string body = JsonConvert.SerializeObject(payload);
+            int effectiveTimeout = timeoutSecondsOverride is > 0 ? timeoutSecondsOverride.Value : _timeoutSeconds;
+            return await MakeRequestAsync(endpoint, body, TimeSpan.FromSeconds(effectiveTimeout), retryAttemptLimitOverride, cancellationToken);
         }
         finally
         {
@@ -485,8 +512,6 @@ public class EmbedClient : IDisposable
                 };
                 break;
         }
-
-        Util.Log($"Embedding Payload:\n{JsonConvert.SerializeObject(parameters, Formatting.Indented)}");
 
         var response = await ExecuteRequest(endpoint, parameters, timeoutSecondsOverride, retryAttemptLimitOverride, cancellationToken);
         

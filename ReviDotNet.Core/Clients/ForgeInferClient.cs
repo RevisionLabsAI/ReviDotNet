@@ -18,7 +18,10 @@ public class ForgeInferClient : IDisposable
     public ForgeInferClient(ForgeInferConfig config)
     {
         _config = config;
-        _http = new HttpClient
+        _http = new HttpClient(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+        })
         {
             BaseAddress = new Uri(config.ForgeUrl.TrimEnd('/') + "/"),
             Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds > 0 ? config.TimeoutSeconds : 300)
@@ -65,7 +68,12 @@ public class ForgeInferClient : IDisposable
         HttpResponseMessage? response = null;
         try
         {
-            response = await _http.PostAsJsonAsync("api/v1/infer", request, cancellationToken);
+            using HttpRequestMessage httpRequest = new(HttpMethod.Post, "api/v1/infer")
+            {
+                Content = JsonContent.Create(request)
+            };
+            httpRequest.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
+            response = await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -93,13 +101,14 @@ public class ForgeInferClient : IDisposable
             string? line;
             while ((line = await reader.ReadLineAsync(cancellationToken)) is not null)
             {
-                if (line.StartsWith("event: "))
+                if (line.StartsWith("event:", StringComparison.Ordinal))
                 {
-                    eventType = line["event: ".Length..].Trim();
+                    string rawEvent = line.Length > 6 && line[6] == ' ' ? line[7..] : line[6..];
+                    eventType = rawEvent.Trim();
                 }
-                else if (line.StartsWith("data: "))
+                else if (line.StartsWith("data:", StringComparison.Ordinal))
                 {
-                    var data = line["data: ".Length..];
+                    string data = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
                     if (eventType == "chunk")
                     {
                         string? text = null;

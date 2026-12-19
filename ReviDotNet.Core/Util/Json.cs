@@ -88,20 +88,32 @@ public static partial class Util
 			}
 		}
 
-		// 2. Strip Markdown code fences (```json ... ``` or ``` ... ```).
-		text = StripCodeFences(text);
+		// 2. Fast path: the raw text is already valid JSON (do this before fence stripping so JSON
+		// strings that contain embedded Markdown code blocks are never truncated).
+		if (TryParseJson(text, out string directValid))
+			return directValid;
 
-		// 3. Fast path: the (possibly de-fenced) text is already valid JSON.
-		if (TryParseJson(text, out string valid))
+		// 3. Strip outer Markdown code fences (```json ... ``` or ``` ... ```).
+		string stripped = StripCodeFences(text);
+		if (TryParseJson(stripped, out string valid))
 			return valid;
 
 		// 4. Bound to the outermost { } or [ ] region (drops surrounding prose) and retry.
-		string bounded = ExtractBracketRegion(text);
-		if (!string.IsNullOrEmpty(bounded) && TryParseJson(bounded, out string boundedValid))
-			return boundedValid;
+		// Check both the de-fenced text and (if different) the original text so an embedded fence
+		// inside a JSON string value cannot mask a valid outer JSON object.
+		string? bestBounded = null;
+		foreach (string source in stripped == text ? new[] { stripped } : new[] { stripped, text })
+		{
+			foreach (string candidate in ExtractBracketRegions(source))
+			{
+				bestBounded ??= candidate;
+				if (TryParseJson(candidate, out string boundedValid))
+					return boundedValid;
+			}
+		}
 
 		// 5. Last resort: lightweight repairs (trailing commas, unbalanced braces/brackets).
-		string repairTarget = string.IsNullOrEmpty(bounded) ? text : bounded;
+		string repairTarget = string.IsNullOrEmpty(bestBounded) ? stripped : bestBounded;
 		string repaired = TryLightweightJsonFixes(repairTarget);
 		if (!string.IsNullOrEmpty(repaired) && TryParseJson(repaired, out string repairedValid))
 			return repairedValid;
@@ -109,21 +121,53 @@ public static partial class Util
 		return "";
 	}
 
-	/// <summary>Returns the contents of the first Markdown code fence if present, otherwise the trimmed input.</summary>
+	/// <summary>
+	/// Strips an outer Markdown code fence (```json ... ``` or ``` ... ```) while preserving any
+	/// embedded triple-backtick blocks inside JSON string payloads.
+	/// </summary>
 	private static string StripCodeFences(string text)
 	{
-		if (string.IsNullOrEmpty(text) || !text.Contains("```"))
-			return text.Trim();
+		if (string.IsNullOrEmpty(text))
+			return "";
 
-		Match m = Regex.Match(text, "```(?:json|JSON)?\\s*([\\s\\S]*?)```");
-		if (m.Success)
-			return m.Groups[1].Value.Trim();
+		string trimmed = text.Trim();
+		if (!trimmed.Contains("```", StringComparison.Ordinal))
+			return trimmed;
 
-		// Unterminated fence — strip the opening marker(s) and continue with the remainder.
-		return text.Replace("```json", string.Empty)
-				   .Replace("```JSON", string.Empty)
-				   .Replace("```", string.Empty)
-				   .Trim();
+		// Prefer matching an outer fence that wraps the whole trimmed text.
+		if (trimmed.StartsWith("```", StringComparison.Ordinal))
+		{
+			int firstNewline = trimmed.IndexOf('\n');
+			if (firstNewline >= 0)
+			{
+				string afterOpening = trimmed[(firstNewline + 1)..];
+				int lastFence = afterOpening.LastIndexOf("```", StringComparison.Ordinal);
+				if (lastFence >= 0)
+				{
+					// Only treat lastFence as the closing outer fence when nothing substantial follows it.
+					string tail = afterOpening[(lastFence + 3)..];
+					if (string.IsNullOrWhiteSpace(tail))
+						return afterOpening[..lastFence].Trim();
+				}
+				// Unterminated outer fence: drop just the opening fence line.
+				return afterOpening.Trim();
+			}
+		}
+
+		// Prose around a fenced block: find the first opening fence (preferring ```json) and the LAST
+		// closing fence on a standalone line (or the last ``` in the text) so embedded code blocks
+		// inside JSON string values do not truncate the extraction.
+		Match open = Regex.Match(trimmed, @"```(?:json|JSON)?[ \t]*\r?\n");
+		if (open.Success)
+		{
+			int contentStart = open.Index + open.Length;
+			int lastClose = trimmed.LastIndexOf("```", StringComparison.Ordinal);
+			if (lastClose >= contentStart)
+				return trimmed[contentStart..lastClose].Trim();
+			return trimmed[contentStart..].Trim();
+		}
+
+		return trimmed;
 	}
 
 	/// <summary>True if <paramref name="candidate"/> parses as JSON; the trimmed text is returned via <paramref name="normalized"/>.</summary>
@@ -144,8 +188,11 @@ public static partial class Util
 		}
 	}
 
-	/// <summary>Returns the substring spanning the outermost {...} or [...] region, or "" if none is found.</summary>
-	private static string ExtractBracketRegion(string input)
+	/// <summary>
+	/// Returns candidate substrings spanning the outermost {...} and/or [...] regions in priority order.
+	/// When both exist and neither encloses the other (e.g. prose "[Note] {...}"), prefers the {...} object region.
+	/// </summary>
+	private static IEnumerable<string> ExtractBracketRegions(string input)
 	{
 		int firstCurly = input.IndexOf('{');
 		int firstSquare = input.IndexOf('[');
@@ -157,17 +204,26 @@ public static partial class Util
 
 		if (hasObject && hasArray)
 		{
-			// Use whichever bracket type encloses the other.
-			return (firstCurly < firstSquare && lastCurly > lastSquare)
-				? input.Substring(firstCurly, lastCurly - firstCurly + 1)
-				: input.Substring(firstSquare, lastSquare - firstSquare + 1);
+			string objRegion = input.Substring(firstCurly, lastCurly - firstCurly + 1);
+			string arrRegion = input.Substring(firstSquare, lastSquare - firstSquare + 1);
+
+			// Only prefer the array region when [...] strictly encloses {...}.
+			if (firstSquare < firstCurly && lastSquare > lastCurly)
+			{
+				yield return arrRegion;
+				yield return objRegion;
+			}
+			else
+			{
+				yield return objRegion;
+				yield return arrRegion;
+			}
+			yield break;
 		}
 		if (hasObject)
-			return input.Substring(firstCurly, lastCurly - firstCurly + 1);
+			yield return input.Substring(firstCurly, lastCurly - firstCurly + 1);
 		if (hasArray)
-			return input.Substring(firstSquare, lastSquare - firstSquare + 1);
-
-		return "";
+			yield return input.Substring(firstSquare, lastSquare - firstSquare + 1);
 	}
 
 	/// <summary>Applies cheap, deterministic JSON repairs: removes trailing commas and balances braces/brackets.</summary>

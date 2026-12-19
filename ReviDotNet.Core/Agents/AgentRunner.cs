@@ -4,6 +4,7 @@
 //  See LICENSE.txt in the project root for full license information.
 // ===================================================================
 
+using System.Text;
 using Newtonsoft.Json;
 
 namespace Revi;
@@ -47,6 +48,7 @@ public class AgentRunner
     private string _selectionRequest = "";
     private string? _lastSelectionKey;
     private ContextSelectionResult? _lastSelection;
+    private bool _selectorFailedThisActivation;
 
     /// <summary>
     /// Optional pre-seeded conversation for an interactive chat turn. When supplied, the run starts
@@ -97,7 +99,10 @@ public class AgentRunner
     private readonly List<string> _stateTraversalHistory = new();
     // What the model did in each activation of _stateTraversalHistory (same indexing): the signal and
     // tool calls of every step, so loop detection can tell a repeated round from a stuck one.
-    private readonly List<string> _activationActivity = new();
+    private readonly List<StringBuilder> _activationActivity = new();
+    // Per-step activity signatures within the current activation so DetectLoop() also catches
+    // repeated identical steps/tool calls inside self-looping or non-transitioning states.
+    private readonly List<string> _currentActivationStepSignatures = new();
     private int _totalSteps;
     private decimal _runTotalCost; // run-wide cumulative USD cost across all states
     private bool _runBudgetWarned; // whether the run-wide 80% warning has been emitted
@@ -193,10 +198,18 @@ public class AgentRunner
 
             // ── Build messages and call LLM ──────────────────────────────────
             try { await SelectVisibleToolsAsync(); }
-            catch (OperationCanceledException) { return Terminate(AgentExitReason.Cancelled); }
+            catch (OperationCanceledException) when (_token.IsCancellationRequested) { return Terminate(AgentExitReason.Cancelled); }
             (bool selectionOverBudget, string? selectionBudgetMessage) = CheckBudget();
             if (selectionOverBudget) return Terminate(AgentExitReason.BudgetExceeded, guardrailMessage: selectionBudgetMessage);
             List<Message> messages = BuildStepMessages();
+
+            ModelProfile? stepModel = ResolveModel();
+            if (!EnsureMessagesFitContextWindow(stepModel, ref messages, out string? contextOverflowMessage))
+            {
+                Util.Log($"AgentRunner '{_profile.Name}': {contextOverflowMessage}");
+                LogStep(AgentReviLogger.Step.GuardrailViolation, contextOverflowMessage!, level: LogLevel.Warning);
+                return Terminate(AgentExitReason.GuardrailViolation, guardrailMessage: contextOverflowMessage);
+            }
 
             CompletionResult? llmResult = null;
             Rlog requestLog = LogStep(
@@ -215,18 +228,40 @@ public class AgentRunner
                     llmResult = await CallLlmAsync(messages);
                     break;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (_token.IsCancellationRequested)
                 {
                     LogStep(AgentReviLogger.Step.Error, "LLM call cancelled", parent: requestLog, level: LogLevel.Warning);
                     return Terminate(AgentExitReason.Cancelled);
+                }
+                catch (ContextWindowExceededException ex)
+                {
+                    Util.Log($"AgentRunner '{_profile.Name}': {ex.Message}");
+                    LogStep(AgentReviLogger.Step.GuardrailViolation, ex.Message, parent: requestLog, level: LogLevel.Warning);
+                    return Terminate(AgentExitReason.GuardrailViolation, guardrailMessage: ex.Message);
+                }
+                catch (InferenceProviderException ex) when (!ex.Failure.IsRetryable)
+                {
+                    Util.Log($"AgentRunner '{_profile.Name}': LLM call failed with non-retryable provider error ({ex.Failure}): {ex.Message}");
+                    LogStep(AgentReviLogger.Step.Error, $"LLM call failed ({ex.Failure}): {ex.Message}", parent: requestLog, level: LogLevel.Error);
+                    return Terminate(AgentExitReason.Error);
                 }
                 catch (Exception ex)
                 {
                     if (llmAttempt < retryLimit)
                     {
                         llmAttempt++;
-                        Util.Log($"AgentRunner '{_profile.Name}': LLM call failed (retry {llmAttempt}/{retryLimit}): {ex.Message}");
+                        double delayMs = Math.Min(10_000, InferenceHttpClient.ApplyJitter(500 * (1 << Math.Min(llmAttempt - 1, 5))));
+                        Util.Log($"AgentRunner '{_profile.Name}': LLM call failed (retry {llmAttempt}/{retryLimit} in {delayMs:0}ms): {ex.Message}");
                         LogStep(AgentReviLogger.Step.Error, $"LLM call failed (retry {llmAttempt}/{retryLimit}): {ex.Message}", parent: requestLog, level: LogLevel.Warning);
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), _token);
+                        }
+                        catch (OperationCanceledException) when (_token.IsCancellationRequested)
+                        {
+                            LogStep(AgentReviLogger.Step.Error, "LLM call cancelled during retry backoff", parent: requestLog, level: LogLevel.Warning);
+                            return Terminate(AgentExitReason.Cancelled);
+                        }
                         continue;
                     }
 
@@ -242,7 +277,7 @@ public class AgentRunner
             // ── Accumulate actual cost from provider-reported usage ──────────
             if (llmResult != null)
             {
-                ModelProfile? resolvedModel = ResolveModel();
+                ModelProfile? resolvedModel = stepModel ?? ResolveModel();
                 if (resolvedModel != null)
                 {
                     decimal actualCost = ComputeCost(resolvedModel, llmResult.InputTokens, llmResult.OutputTokens);
@@ -252,7 +287,6 @@ public class AgentRunner
             }
 
             string rawResponse = llmResult?.Selected ?? "";
-            _conversationHistory.Add(new Message("assistant", rawResponse));
 
             LogStep(
                 AgentReviLogger.Step.LlmResponse,
@@ -262,6 +296,18 @@ public class AgentRunner
                 object1Name: "raw",
                 object2: BuildCompletionMeta(llmResult),
                 object2Name: "meta");
+
+            // ── Degenerate repetition loop circuit breaker ───────────────────
+            if (string.Equals(llmResult?.FinishReason, "repetition", StringComparison.OrdinalIgnoreCase))
+            {
+                const string repMsg = "LLM output entered a degenerate repetition loop.";
+                Util.Log($"AgentRunner '{_profile.Name}': {repMsg}");
+                LogStep(AgentReviLogger.Step.GuardrailViolation, repMsg, parent: requestLog, level: LogLevel.Warning);
+                return Terminate(AgentExitReason.LoopDetected, guardrailMessage: repMsg);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rawResponse))
+                _conversationHistory.Add(new Message("assistant", rawResponse));
 
             // ── Deserialize structured response ──────────────────────────────
             AgentStepResponse? stepResponse = TryDeserializeStep(rawResponse);
@@ -275,6 +321,10 @@ public class AgentRunner
                 {
                     _malformedStepsThisActivation++;
                     LogStep(AgentReviLogger.Step.Error, "Step response was not valid JSON — asking the model to reformat", parent: requestLog, level: LogLevel.Warning);
+                    // Preserve user/assistant turn alternation without ever inserting an empty assistant message
+                    // (Claude and Gemini both reject empty content[] / parts[] with HTTP 400).
+                    if (string.IsNullOrWhiteSpace(rawResponse))
+                        _conversationHistory.Add(new Message("assistant", "(empty response)"));
                     _conversationHistory.Add(new Message("user",
                         "Your previous reply could not be parsed. Respond with EXACTLY ONE JSON object matching the required format — "
                         + "no markdown code fences, no text before or after the JSON."));
@@ -286,11 +336,13 @@ public class AgentRunner
             }
 
             _lastContent = stepResponse.Content;
-            _activationActivity[^1] += JsonConvert.SerializeObject(new object?[]
+            string stepSignature = JsonConvert.SerializeObject(new object?[]
             {
                 stepResponse.Signal?.Trim().ToUpperInvariant(),
                 stepResponse.ToolCalls.Select(tc => new[] { tc.Name, tc.Input })
             });
+            _activationActivity[^1].Append(stepSignature);
+            _currentActivationStepSignatures.Add(stepSignature);
 
             // ── Surface optional thinking output ─────────────────────────────
             if (!string.IsNullOrWhiteSpace(stepResponse.Thinking))
@@ -393,22 +445,49 @@ public class AgentRunner
                     // AgentRunContext so InvokeAgentTool sees the correct parent log.
                     int maxParallel = _currentState.Guardrails.MaxParallelTools ?? callsToRun.Count;
                     if (maxParallel < 1) maxParallel = 1;
-                    var gate = new SemaphoreSlim(maxParallel, maxParallel);
+                    using SemaphoreSlim gate = new(maxParallel, maxParallel);
+
+                    TimeSpan? remainingStateTimeout = GetRemainingStateTimeout();
+                    using CancellationTokenSource? toolTimeoutCts = remainingStateTimeout.HasValue
+                        ? CancellationTokenSource.CreateLinkedTokenSource(_token)
+                        : null;
+                    toolTimeoutCts?.CancelAfter(remainingStateTimeout!.Value);
+                    CancellationToken toolToken = toolTimeoutCts?.Token ?? _token;
 
                     ToolCallResult[] toolResults;
                     try
                     {
                         toolResults = await Task.WhenAll(
-                            callsToRun.Select(tc => DispatchToolWithLogging(tc, requestLog, gate))
+                            callsToRun.Select(tc => DispatchToolWithLogging(tc, requestLog, gate, toolToken))
                         );
                     }
-                    catch (OperationCanceledException)
+                    catch (OperationCanceledException) when (_token.IsCancellationRequested)
                     {
                         LogStep(AgentReviLogger.Step.Error, "Tool execution cancelled", level: LogLevel.Warning);
                         return Terminate(AgentExitReason.Cancelled);
                     }
+                    catch (OperationCanceledException) when (toolTimeoutCts is { IsCancellationRequested: true })
+                    {
+                        string timeoutMsg = $"State '{_currentStateName}' timeout ({_currentState.Guardrails.TimeoutSeconds}s) exceeded.";
+                        Util.Log($"AgentRunner '{_profile.Name}': {timeoutMsg}");
+                        LogStep(AgentReviLogger.Step.GuardrailViolation, $"Guardrail violated: {timeoutMsg}", level: LogLevel.Warning);
+                        return Terminate(AgentExitReason.GuardrailViolation, guardrailMessage: timeoutMsg);
+                    }
 
                     _currentStateToolCalls += callsToRun.Count;
+
+                    // Propagate any nested tool/sub-agent cost back into state and run cost accounting.
+                    decimal toolsCost = toolResults.Sum(r => r.Cost);
+                    if (toolsCost > 0m)
+                    {
+                        _currentStateCost += toolsCost;
+                        _runTotalCost += toolsCost;
+                    }
+
+                    // If cancellation arrived while tools were finishing (even when a tool did not throw),
+                    // exit as Cancelled immediately rather than advancing the step or completing.
+                    if (_token.IsCancellationRequested)
+                        return Terminate(AgentExitReason.Cancelled);
 
                     // Append all tool results to conversation history
                     foreach (var result in toolResults)
@@ -531,9 +610,13 @@ public class AgentRunner
         _currentStateCost = 0m;
         _currentStateBudgetWarned = false;
         _stateActivatedAt = DateTime.UtcNow;
+        _currentActivationStepSignatures.Clear();
+        _selectorFailedThisActivation = false;
+        _lastSelectionKey = null;
+        _lastSelection = null;
 
         _stateTraversalHistory.Add(stateName);
-        _activationActivity.Add("");
+        _activationActivity.Add(new StringBuilder());
         Util.Log($"AgentRunner '{_profile.Name}': Entered state '{stateName}' (cycle {_currentStateCycles}).");
     }
 
@@ -689,14 +772,28 @@ public class AgentRunner
         return model;
     }
 
+    private TimeSpan? GetRemainingStateTimeout()
+    {
+        if (!_currentState.Guardrails.TimeoutSeconds.HasValue)
+            return null;
+        double remainingSeconds = _currentState.Guardrails.TimeoutSeconds.Value - (DateTime.UtcNow - _stateActivatedAt).TotalSeconds;
+        return TimeSpan.FromSeconds(Math.Max(0.001, remainingSeconds));
+    }
+
     /// <summary>
-    /// Loop detection over the state traversal history. A loop is the most recent round of states
-    /// (of any length) having just run twice in a row with the same signals and the same tool calls,
-    /// and the run now starting that round a third time. Rounds that revisit the same states but do
-    /// different work — a new search query, say — are not a loop.
+    /// Loop detection over the state traversal history AND within the current activation (for self-looping
+    /// or non-transitioning states). A loop is either:
+    /// <list type="bullet">
+    ///   <item>The most recent cross-state round (of any length) having run twice in a row with identical
+    ///   signals and tool calls, and the run now starting that round a third time; or</item>
+    ///   <item>Within the current state activation, the most recent step cycle (1 or more steps) having
+    ///   repeated twice consecutively with identical signals and tool calls.</item>
+    /// </list>
+    /// Rounds or self-loop steps that do different work (e.g. a new query or tool input) are not a loop.
     /// </summary>
     private bool DetectLoop()
     {
+        // 1. Cross-state traversal loop detection.
         // The last entry is the activation now starting; everything before it has finished.
         int n = _stateTraversalHistory.Count;
 
@@ -709,7 +806,7 @@ public class AgentRunner
             for (int i = n - 2; i > n - 2 - len; i--)
             {
                 if (_stateTraversalHistory[i] != _stateTraversalHistory[i - len]
-                    || _activationActivity[i] != _activationActivity[i - len])
+                    || !StringBuilderEquals(_activationActivity[i], _activationActivity[i - len]))
                 {
                     repeats = false;
                     break;
@@ -717,7 +814,36 @@ public class AgentRunner
             }
             if (repeats) return true;
         }
+
+        // 2. Intra-activation step loop detection (covers self-loops and no-transition stalls).
+        int m = _currentActivationStepSignatures.Count;
+        for (int len = 1; 2 * len <= m; len++)
+        {
+            bool repeats = true;
+            for (int i = m - 1; i >= m - len; i--)
+            {
+                if (!string.Equals(_currentActivationStepSignatures[i], _currentActivationStepSignatures[i - len], StringComparison.Ordinal))
+                {
+                    repeats = false;
+                    break;
+                }
+            }
+            if (repeats) return true;
+        }
+
         return false;
+    }
+
+    private static bool StringBuilderEquals(StringBuilder a, StringBuilder b)
+    {
+        if (a.Length != b.Length)
+            return false;
+        for (int i = 0; i < a.Length; i++)
+        {
+            if (a[i] != b[i])
+                return false;
+        }
+        return true;
     }
 
 
@@ -766,7 +892,7 @@ public class AgentRunner
 
         if (!string.IsNullOrWhiteSpace(_profile.SystemPrompt))
         {
-            parts.Add(_profile.SystemPrompt);
+            parts.Add(SubstituteInputs(_profile.SystemPrompt));
         }
 
         return parts;
@@ -954,13 +1080,20 @@ public class AgentRunner
         string? key;
         try { key = _contextSelector.GetCacheKey(state, candidates, options); }
         catch { key = null; }
-        bool cached = key is not null && key == _lastSelectionKey && _lastSelection is not null;
+        bool cached = (_selectorFailedThisActivation && _lastSelection is not null)
+            || (key is not null && key == _lastSelectionKey && _lastSelection is not null);
         ContextSelectionResult selected;
         try { selected = cached ? _lastSelection! : await _contextSelector.SelectAsync(state, candidates, options, _token); }
         catch (OperationCanceledException) when (_token.IsCancellationRequested) { throw; }
         catch (OperationCanceledException) { selected = new(candidates, "selector-timeout", null); }
         catch { selected = new(candidates, "selector-unavailable", null); }
-        if (!cached && selected.FallbackReason is null) { _lastSelectionKey = key; _lastSelection = selected; }
+        if (!cached)
+        {
+            _lastSelectionKey = key;
+            _lastSelection = selected;
+            if (selected.FallbackReason is not null)
+                _selectorFailedThisActivation = true;
+        }
         // Defense in depth even when the host replaces the selector implementation.
         HashSet<string> selectedIds = (selected.FallbackReason is null ? selected.Candidates : candidates).Select(c => c.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         _visibleTools = candidates.Where(c => c.Required || selectedIds.Contains(c.Id)).Select(c => c.Id).ToArray();
@@ -995,6 +1128,111 @@ public class AgentRunner
 
 
     // ==============
+    //  Context Compaction
+    // ==============
+
+    private const int CompactedMessageMaxChars = 1200;
+    private const int CompactedHeadChars = 450;
+    private const int CompactedTailChars = 350;
+    private const int RecentMessagesToPreserve = 4;
+
+    private static int EstimateMessageTokens(List<Message> messages)
+        => Util.EstTokenCountFromCharCount(messages.Sum(m => m.Role.Length + m.Content.Length));
+
+    /// <summary>
+    /// Compacts oldest large tool-result messages in <see cref="_conversationHistory"/> (preserving the
+    /// system message, initial user message, and recent turns) whenever estimated input approaches 80% of
+    /// <paramref name="model"/>'s <see cref="ModelProfile.ContextWindow"/>. Returns <see langword="false"/>
+    /// with a diagnostic message if the prompt still exceeds the context window after compaction.
+    /// </summary>
+    private bool EnsureMessagesFitContextWindow(ModelProfile? model, ref List<Message> messages, out string? overflowMessage)
+    {
+        overflowMessage = null;
+        if (model is null || model.ContextWindow <= 0)
+            return true;
+
+        int softThreshold = Math.Max(1, (int)(model.ContextWindow * 0.80));
+        int estTokens = EstimateMessageTokens(messages);
+        if (estTokens < softThreshold)
+            return true;
+
+        int compactedCount = 0;
+        int protectedTailStart = Math.Max(1, _conversationHistory.Count - RecentMessagesToPreserve);
+
+        // Pass 1: compact oldest large tool-result messages outside the preserved recent window.
+        for (int i = 1; i < protectedTailStart && estTokens >= softThreshold; i++)
+        {
+            if (TryCompactHistoryMessage(i, toolResultsOnly: true, CompactedHeadChars, CompactedTailChars))
+            {
+                compactedCount++;
+                messages = BuildStepMessages();
+                estTokens = EstimateMessageTokens(messages);
+            }
+        }
+
+        // Pass 2: if still over the hard window, compact older large non-tool messages (still keeping index 0 + recent turns).
+        for (int i = 1; i < protectedTailStart && estTokens >= model.ContextWindow; i++)
+        {
+            if (TryCompactHistoryMessage(i, toolResultsOnly: false, CompactedHeadChars, CompactedTailChars))
+            {
+                compactedCount++;
+                messages = BuildStepMessages();
+                estTokens = EstimateMessageTokens(messages);
+            }
+        }
+
+        // Pass 3: if still over the hard window, compact large tool-result messages even inside recent turns.
+        for (int i = protectedTailStart; i < _conversationHistory.Count && estTokens >= model.ContextWindow; i++)
+        {
+            if (TryCompactHistoryMessage(i, toolResultsOnly: true, CompactedHeadChars, CompactedTailChars))
+            {
+                compactedCount++;
+                messages = BuildStepMessages();
+                estTokens = EstimateMessageTokens(messages);
+            }
+        }
+
+        if (compactedCount > 0)
+        {
+            Util.Log($"AgentRunner '{_profile.Name}': Compacted {compactedCount} message(s) in conversation history (~{estTokens} estimated tokens vs {model.ContextWindow} context window).");
+        }
+
+        if (estTokens >= model.ContextWindow)
+        {
+            overflowMessage = $"Context window ({model.ContextWindow} tokens) exceeded for model '{model.Name}' (~{estTokens} estimated input tokens after compacting {compactedCount} message(s)).";
+            return false;
+        }
+
+        return true;
+    }
+
+    private bool TryCompactHistoryMessage(int index, bool toolResultsOnly, int headChars, int tailChars)
+    {
+        Message msg = _conversationHistory[index];
+        if (string.IsNullOrEmpty(msg.Content) || msg.Content.Length <= CompactedMessageMaxChars)
+            return false;
+
+        if (toolResultsOnly && !msg.Content.StartsWith("[Tool:", StringComparison.Ordinal))
+            return false;
+
+        const string notice = "\n\n[...middle truncated to stay within model context window...]\n\n";
+        int keepHead = Math.Min(headChars, msg.Content.Length);
+        int keepTail = Math.Min(tailChars, Math.Max(0, msg.Content.Length - keepHead));
+        int omitted = msg.Content.Length - keepHead - keepTail;
+        if (omitted <= notice.Length)
+            return false;
+
+        string compacted = string.Concat(
+            msg.Content.AsSpan(0, keepHead),
+            notice,
+            msg.Content.AsSpan(msg.Content.Length - keepTail));
+
+        _conversationHistory[index] = new Message(msg.Role, compacted, msg.Images);
+        return true;
+    }
+
+
+    // ==============
     //  LLM Invocation
     // ==============
 
@@ -1015,9 +1253,25 @@ public class AgentRunner
         if (model.Provider?.InferenceClient is null)
             throw new Exception($"AgentRunner '{_profile.Name}': Model '{model.Name}' has no inference client.");
 
-        // Apply state-level inline settings overrides on top of model defaults.
-        var s = _currentState.InlineSettings;
-        int estInputTokens = Util.EstTokenCountFromCharCount(messages.Sum(m => m.Role.Length + m.Content.Length));
+        // Apply state-level inline settings overrides on top of state prompt and model defaults.
+        Prompt? s = _currentState.InlineSettings;
+        Prompt? statePrompt = !string.IsNullOrWhiteSpace(_currentState.Prompt) ? _prompts.Get(_currentState.Prompt) : null;
+
+        string? thinkingRaw = !string.IsNullOrWhiteSpace(s?.Thinking)
+            ? s.Thinking
+            : (!string.IsNullOrWhiteSpace(statePrompt?.Thinking) ? statePrompt.Thinking : model.Thinking);
+        string? resolvedThinking = model.ResolveThinking(thinkingRaw);
+
+        string? geminiSafetyThreshold = !string.IsNullOrWhiteSpace(s?.GeminiSafetyThreshold)
+            ? s.GeminiSafetyThreshold
+            : (!string.IsNullOrWhiteSpace(model.GeminiSafetyThreshold) ? model.GeminiSafetyThreshold : statePrompt?.GeminiSafetyThreshold);
+
+        TimeSpan? remainingTimeout = GetRemainingStateTimeout();
+        int? inactivityTimeoutSeconds = remainingTimeout.HasValue
+            ? Math.Max(1, (int)Math.Ceiling(remainingTimeout.Value.TotalSeconds))
+            : _currentState.Guardrails.TimeoutSeconds;
+
+        int estInputTokens = EstimateMessageTokens(messages);
         CompletionResult? result = await model.Provider.InferenceClient.GenerateAsync(
             messages: messages,
             model: model.ModelString,
@@ -1035,8 +1289,10 @@ public class AgentRunner
             guidanceType: GuidanceType.Json,
             guidanceString: AgentStepSchema.Schema,
             useSearchGrounding: s?.UseSearchGrounding ?? null,
+            geminiSafetyThreshold: geminiSafetyThreshold,
+            thinking: resolvedThinking,
             cancellationToken: _token,
-            inactivityTimeoutSeconds: _currentState.Guardrails.TimeoutSeconds);
+            inactivityTimeoutSeconds: inactivityTimeoutSeconds);
 
         // Loop-detection circuit breaker (post-hoc): flag a degenerate repetition loop with a truthful
         // finish reason so the step handling and the trace (BuildCompletionMeta stamps finishReason into
@@ -1077,7 +1333,7 @@ public class AgentRunner
     ///   • <paramref name="gate"/> bounds how many calls from this step run concurrently; a
     ///     tool-start event marks the queued → running transition once a slot is acquired.
     /// </summary>
-    private async Task<ToolCallResult> DispatchToolWithLogging(AgentToolCall tc, Rlog stepLog, SemaphoreSlim gate)
+    private async Task<ToolCallResult> DispatchToolWithLogging(AgentToolCall tc, Rlog stepLog, SemaphoreSlim gate, CancellationToken toolToken)
     {
         Rlog toolCallRlog = LogStep(
             AgentReviLogger.Step.ToolCall,
@@ -1088,7 +1344,7 @@ public class AgentRunner
             object2: tc.Name,
             object2Name: "tool");
 
-        await gate.WaitAsync(_token);
+        await gate.WaitAsync(toolToken);
         try
         {
             // Slot acquired: the call moves from queued to running.
@@ -1103,7 +1359,7 @@ public class AgentRunner
             AgentRunContext dispatchCtx = _ctx.ForToolDispatch(toolCallRlog, _currentState.Guardrails.MaxAgentDepth, _authorizedContext);
             using (AgentRunContext.Push(dispatchCtx))
             {
-                result = await ExecuteToolAsync(tc.Name, tc.Input);
+                result = await ExecuteToolAsync(tc.Name, tc.Input, toolToken);
             }
 
             AgentReviLogger.LogStep(
@@ -1131,15 +1387,15 @@ public class AgentRunner
         }
     }
 
-    private async Task<ToolCallResult> ExecuteToolAsync(string toolName, string input)
+    private async Task<ToolCallResult> ExecuteToolAsync(string toolName, string input, CancellationToken toolToken)
     {
         // Check built-in registry first
         IBuiltInTool? builtIn = _tools.GetBuiltIn(toolName);
         if (builtIn != null)
         {
-            try { return await builtIn.ExecuteAsync(input, _token); }
-            // The run being cancelled is not a tool failure to hand back to the model.
-            catch (OperationCanceledException) when (_token.IsCancellationRequested) { throw; }
+            try { return await builtIn.ExecuteAsync(input, toolToken); }
+            // The run being cancelled or timing out on its state budget is not a tool failure to hand back to the model.
+            catch (OperationCanceledException) when (toolToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 return new ToolCallResult { ToolName = toolName, Failed = true, ErrorMessage = ex.Message };
@@ -1303,26 +1559,13 @@ public class AgentRunner
         if (result == null) return new { };
         return new
         {
-            inputTokens = TryGetIntProperty(result, "InputTokens"),
-            outputTokens = TryGetIntProperty(result, "OutputTokens"),
-            model = TryGetStringProperty(result, "Model"),
+            inputTokens = result.InputTokens,
+            outputTokens = result.OutputTokens,
+            model = result.Model,
             // Surfaced so trace consumers (e.g. Refinery truncation invariants) can detect steps that
             // hit the output-token ceiling ("max_tokens" / "length") without re-querying the provider.
-            finishReason = TryGetStringProperty(result, "FinishReason")
+            finishReason = result.FinishReason
         };
-    }
-
-    private static int? TryGetIntProperty(object obj, string name)
-    {
-        var prop = obj.GetType().GetProperty(name);
-        if (prop == null) return null;
-        try { return (int?)Convert.ChangeType(prop.GetValue(obj), typeof(int)); } catch { return null; }
-    }
-
-    private static string? TryGetStringProperty(object obj, string name)
-    {
-        var prop = obj.GetType().GetProperty(name);
-        return prop?.GetValue(obj) as string;
     }
 
 
