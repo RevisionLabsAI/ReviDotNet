@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace Revi.Tests.Helpers;
@@ -36,10 +37,20 @@ public sealed record FakeAgentTurn(
 
 public static class FakeInferenceServer
 {
+    private static WebApplicationBuilder CreateTestBuilder()
+    {
+        // Use an empty builder instead of CreateBuilder() so ASP.NET Core does not register
+        // appsettings.json PhysicalFileProvider watchers (which exhaust Linux's default 128
+        // inotify instance limit across repeated TestServer instantiations).
+        var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+        builder.Services.AddRouting();
+        builder.WebHost.UseTestServer();
+        return builder;
+    }
+
     public static (TestServer Server, Uri BaseAddress) Create()
     {
-        var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
+        var builder = CreateTestBuilder();
         var app = builder.Build();
 
         // vLLM/OpenAI: prompt completions
@@ -239,8 +250,7 @@ public static class FakeInferenceServer
         if (turns == null || turns.Count == 0)
             throw new ArgumentException("WithScript requires at least one turn.", nameof(turns));
 
-        var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
+        var builder = CreateTestBuilder();
         var app = builder.Build();
 
         int counter = 0;

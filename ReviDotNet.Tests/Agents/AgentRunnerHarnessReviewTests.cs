@@ -228,6 +228,9 @@ public sealed class AgentRunnerHarnessReviewTests
 
         result.ExitReason.Should().Be(AgentExitReason.GuardrailViolation);
         result.GuardrailViolationMessage.Should().Contain("timeout");
+        // ExecuteToolAsync stops waiting via WaitAsync(toolToken) as soon as the deadline fires,
+        // so the cooperative tool's cancellation continuation may finish a tick after Agent.Run returns.
+        await tool.Cancelled.WaitAsync(TimeSpan.FromSeconds(2));
         tool.WasCancelled.Should().BeTrue();
         elapsed.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(4));
     }
@@ -488,14 +491,17 @@ public sealed class AgentRunnerHarnessReviewTests
     /// <summary>A tool that takes far longer than the state allows, with or without honouring its token.</summary>
     private sealed class SlowTool(bool honoursCancellation) : IBuiltInTool
     {
+        private readonly TaskCompletionSource _cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public string Name { get; } = "slow-tool-" + Guid.NewGuid().ToString("N");
         public string Description => "A slow test tool.";
-        public bool WasCancelled { get; private set; }
+        public bool WasCancelled => _cancelled.Task.IsCompletedSuccessfully;
+        public Task Cancelled => _cancelled.Task;
 
         public async Task<ToolCallResult> ExecuteAsync(string input, CancellationToken token)
         {
             try { await Task.Delay(6_000, honoursCancellation ? token : CancellationToken.None); }
-            catch (OperationCanceledException) { WasCancelled = true; throw; }
+            catch (OperationCanceledException) { _cancelled.TrySetResult(); throw; }
             return new ToolCallResult { ToolName = Name, Output = "done" };
         }
     }
