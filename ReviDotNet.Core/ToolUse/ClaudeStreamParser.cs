@@ -120,6 +120,12 @@ public sealed class ClaudeStreamParser
                         if (delta!["citation"] is JToken citation) citations.Add(citation.DeepClone());
                         break;
                     }
+                    case "compaction_delta":
+                    {
+                        string content = (string?)delta!["content"] ?? string.Empty;
+                        block["content"] = ((string?)block["content"] ?? string.Empty) + content;
+                        break;
+                    }
                 }
                 break;
             }

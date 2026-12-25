@@ -53,6 +53,12 @@ public sealed class ToolDefinition
     /// </summary>
     public bool CacheBreakpoint { get; init; }
 
+    /// <summary>
+    /// Optional per-tool cache TTL (for example <c>"5m"</c> or <c>"1h"</c>) used when this tool carries a
+    /// cache breakpoint. Defaults to <see cref="ToolChatRequest.CacheTtl"/> when null.
+    /// </summary>
+    public string? CacheTtl { get; init; }
+
     /// <summary>Creates a client tool.</summary>
     public ToolDefinition(string name, string description, JObject inputSchema, bool strict = false, bool deferLoading = false)
     {

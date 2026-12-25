@@ -241,10 +241,17 @@ public class ToolChatTests
         events.OfType<ToolCallFinishedEvent>().Should().HaveCount(2);
         session.Messages.Select(m => m.Role).Should().Equal("user", "system", "assistant", "user", "assistant");
         session.Messages[3].ToolResultIds.Should().Equal("tu_1", "tu_2");
+        // Round 1 places the cache breakpoint on the trailing system note so it is cached on Round 1.
+        JObject first = handler.Bodies[0];
+        var firstMessages = (JArray)first["messages"]!;
+        firstMessages[0]["content"]![0]!["cache_control"].Should().BeNull();
+        firstMessages[1]["role"]!.Value<string>().Should().Be("system");
+        firstMessages[1]["content"]![0]!["cache_control"]!["type"]!.Value<string>().Should().Be("ephemeral");
         // The second request replays the assistant's raw blocks and carries the results.
         JObject second = handler.Bodies[1];
         var messages = (JArray)second["messages"]!;
         messages[1]["role"]!.Value<string>().Should().Be("system");
+        messages[1]["content"]![0]!["cache_control"].Should().BeNull("Round 2 clears the Round-1 SystemNote breakpoint");
         messages[2]["content"]![1]!["type"]!.Value<string>().Should().Be("tool_use");
         messages[3]["content"]![0]!["tool_use_id"]!.Value<string>().Should().Be("tu_1");
         messages[3]["content"]![0]!["content"]!.Value<string>().Should().Be("Oslo:ok");
@@ -344,6 +351,376 @@ public class ToolChatTests
 
         events.OfType<TurnCompletedEvent>().Single().StopReason.Should().Be("round_limit");
         handler.Requests.Should().HaveCount(3);
+    }
+
+    // ── Prompt caching, multi-block system, and context management ───────────────
+
+    [Fact]
+    public void BuildBody_CacheTtl_DefaultOmitsTtlAndNonDefaultEmitsTtl()
+    {
+        var defaultRequest = new ToolChatRequest
+        {
+            Model = "claude-sonnet-5-5",
+            System = "Static prompt.",
+            Messages = new[] { ChatMessage.User("hi", cacheBreakpoint: true) },
+            Tools = new[] { Weather }
+        };
+
+        JObject defaultBody = ClaudePayloads.BuildBody(defaultRequest);
+        defaultBody["cache_control"].Should().BeNull("automatic caching is off by default");
+        JToken.DeepEquals(defaultBody["system"]![0]!["cache_control"], new JObject { ["type"] = "ephemeral" }).Should().BeTrue();
+        JToken.DeepEquals(defaultBody["tools"]![0]!["cache_control"], new JObject { ["type"] = "ephemeral" }).Should().BeTrue();
+        JToken.DeepEquals(defaultBody["messages"]![0]!["content"]![0]!["cache_control"], new JObject { ["type"] = "ephemeral" }).Should().BeTrue();
+
+        var explicitUser = ChatMessage.User("hi", cacheBreakpoint: true);
+        var ttlRequest = new ToolChatRequest
+        {
+            Model = "claude-sonnet-5-5",
+            System = "Static prompt.",
+            Messages = new[] { explicitUser, ChatMessage.User("short", cacheBreakpoint: true, cacheTtl: "5m") },
+            Tools = new[] { Weather },
+            CacheTtl = "1h"
+        };
+
+        JObject ttlBody = ClaudePayloads.BuildBody(ttlRequest);
+        var expected1h = new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" };
+        var expected5m = new JObject { ["type"] = "ephemeral", ["ttl"] = "5m" };
+        JToken.DeepEquals(ttlBody["system"]![0]!["cache_control"], expected1h).Should().BeTrue();
+        JToken.DeepEquals(ttlBody["tools"]![0]!["cache_control"], expected1h).Should().BeTrue();
+        JToken.DeepEquals(ttlBody["messages"]![0]!["content"]![0]!["cache_control"], expected1h).Should().BeTrue();
+        JToken.DeepEquals(ttlBody["messages"]![1]!["content"]![0]!["cache_control"], expected5m).Should().BeTrue("an explicit per-message TTL is preserved");
+        explicitUser.Blocks[0]["cache_control"]!["ttl"].Should().BeNull("BuildBody does not mutate caller ChatMessage instances");
+    }
+
+    [Fact]
+    public void BuildBody_AutomaticCaching_EmitsTopLevelCacheControlAndStripsPerMessageBreakpoints()
+    {
+        var user = ChatMessage.User("hello", cacheBreakpoint: true);
+        var request = new ToolChatRequest
+        {
+            Model = "claude-sonnet-5-5",
+            System = "Static prompt.",
+            Messages = new[] { user },
+            Tools = new[] { Weather },
+            CacheTtl = "1h",
+            AutomaticCaching = true
+        };
+
+        JObject body = ClaudePayloads.BuildBody(request);
+
+        JToken.DeepEquals(body["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+        body["messages"]![0]!["content"]![0]!["cache_control"].Should().BeNull("per-message breakpoints are omitted in automatic caching mode");
+        user.Blocks[0]["cache_control"].Should().NotBeNull("BuildBody does not mutate caller ChatMessage instances");
+        body["system"]![0]!["cache_control"]!["ttl"]!.Value<string>().Should().Be("1h");
+        body["tools"]![0]!["cache_control"]!["ttl"]!.Value<string>().Should().Be("1h");
+    }
+
+    [Fact]
+    public async Task Session_AutomaticCaching_EmitsTopLevelCacheControlAndRespectsCacheConversation()
+    {
+        var handler = new ScriptedHandler(
+            _ => Sse(ToolUseStream("tu_1", "get_weather", "{\"city\":\"Oslo\"}")),
+            _ => Sse(EndTurnStream("Oslo 3°.")),
+            _ => Sse(EndTurnStream("No caching.")));
+        using var client = NewClient(handler);
+        var options = new ToolChatSessionOptions
+        {
+            Model = "m",
+            System = "sys",
+            Tools = new[] { Weather },
+            AutomaticCaching = true,
+            CacheTtl = "1h",
+            CacheConversation = true
+        };
+        var session = new ToolChatSession(client, options, new FakeExecutor());
+
+        await Drain(session.SendAsync("weather?", "now: 14:00"));
+
+        foreach (JObject body in handler.Bodies)
+        {
+            JToken.DeepEquals(body["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+            foreach (JToken msg in (JArray)body["messages"]!)
+                foreach (JToken block in (JArray)msg["content"]!)
+                    block["cache_control"].Should().BeNull("automatic caching omits all per-message breakpoints");
+        }
+
+        // Disabling CacheConversation turns off top-level automatic caching as well.
+        options.CacheConversation = false;
+        await Drain(session.SendAsync("second turn"));
+        handler.Bodies[2]["cache_control"].Should().BeNull("AutomaticCaching requires CacheConversation to be enabled");
+    }
+
+    [Fact]
+    public async Task Session_ExplicitBreakpoints_IncludesRound1SystemNoteAndClearsOnNextTurn()
+    {
+        var handler = new ScriptedHandler(
+            _ => Sse(EndTurnStream("First reply.")),
+            _ => Sse(EndTurnStream("Second reply.")));
+        using var client = NewClient(handler);
+        var session = new ToolChatSession(client, new ToolChatSessionOptions
+        {
+            Model = "m",
+            System = "sys",
+            CacheTtl = "1h"
+        }, new FakeExecutor());
+
+        await Drain(session.SendAsync("first question", "turn-1 live facts"));
+        await Drain(session.SendAsync("second question"));
+
+        // Turn 1: user message has no breakpoint; trailing SystemNote carries the 1h breakpoint.
+        var turn1Messages = (JArray)handler.Bodies[0]["messages"]!;
+        turn1Messages.Should().HaveCount(2);
+        turn1Messages[0]["role"]!.Value<string>().Should().Be("user");
+        turn1Messages[0]["content"]![0]!["cache_control"].Should().BeNull();
+        turn1Messages[1]["role"]!.Value<string>().Should().Be("system");
+        JToken.DeepEquals(turn1Messages[1]["content"]![0]!["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+        handler.Bodies[0]["cache_control"].Should().BeNull();
+
+        // Turn 2 (no SystemNote): Turn 1's SystemNote breakpoint is cleared, and Turn 2's user message carries it.
+        var turn2Messages = (JArray)handler.Bodies[1]["messages"]!;
+        turn2Messages.Should().HaveCount(4);
+        turn2Messages[0]["content"]![0]!["cache_control"].Should().BeNull();
+        turn2Messages[1]["content"]![0]!["cache_control"].Should().BeNull("earlier SystemNote breakpoint must be cleared");
+        turn2Messages[2]["content"]![0]!["cache_control"].Should().BeNull();
+        JToken.DeepEquals(turn2Messages[3]["content"]![0]!["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+    }
+
+    [Fact]
+    public void BuildBody_MultiBlockSystem_SupportsDynamicTailAndOrderedSystemBlocks()
+    {
+        // Legacy System + DynamicSystem (static cached, dynamic uncached).
+        JObject legacyWithDynamic = ClaudePayloads.BuildBody(new ToolChatRequest
+        {
+            Model = "m",
+            System = "Frozen static instructions.",
+            DynamicSystem = "Current time: 14:00",
+            CacheSystem = true,
+            CacheTtl = "1h",
+            Messages = new[] { ChatMessage.User("hi") }
+        });
+
+        var legacySystem = (JArray)legacyWithDynamic["system"]!;
+        legacySystem.Should().HaveCount(2);
+        legacySystem[0]["text"]!.Value<string>().Should().Be("Frozen static instructions.");
+        JToken.DeepEquals(legacySystem[0]["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+        legacySystem[1]["text"]!.Value<string>().Should().Be("Current time: 14:00");
+        legacySystem[1]["cache_control"].Should().BeNull();
+
+        // Ordered SystemBlocks with per-block CacheControl and per-block TTL override.
+        JObject orderedBody = ClaudePayloads.BuildBody(new ToolChatRequest
+        {
+            Model = "m",
+            System = "Ignored when SystemBlocks is set.",
+            CacheTtl = "5m",
+            SystemBlocks = new[]
+            {
+                new SystemBlock("Core rules.", CacheControl: true, CacheTtl: "1h"),
+                new SystemBlock("Project memory.", CacheControl: true),
+                new SystemBlock("", CacheControl: false),
+                new SystemBlock("Per-turn state.", CacheControl: false)
+            },
+            Messages = new[] { ChatMessage.User("hi") }
+        });
+
+        var blocks = (JArray)orderedBody["system"]!;
+        blocks.Should().HaveCount(3, "empty system blocks are skipped");
+        blocks[0]["text"]!.Value<string>().Should().Be("Core rules.");
+        JToken.DeepEquals(blocks[0]["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+        blocks[1]["text"]!.Value<string>().Should().Be("Project memory.");
+        JToken.DeepEquals(blocks[1]["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "5m" }).Should().BeTrue();
+        blocks[2]["text"]!.Value<string>().Should().Be("Per-turn state.");
+        blocks[2]["cache_control"].Should().BeNull();
+    }
+
+    [Fact]
+    public async Task BuildBodyAndClient_ContextManagement_EmitsEditsAndRequiredBetaHeaders()
+    {
+        var contextManagement = new ContextManagementConfig(
+            ContextManagementEdit.ClearThinking(keepThinkingTurns: 2),
+            ContextManagementEdit.ClearToolUses(
+                triggerInputTokens: 80_000,
+                keepToolUses: 4,
+                clearAtLeastTokens: 10_000,
+                excludeTools: new[] { "memory", "get_weather" },
+                clearToolInputs: true),
+            ContextManagementEdit.Compact(
+                triggerInputTokens: 150_000,
+                instructions: "Preserve active file paths and open tasks.",
+                pauseAfterCompaction: true));
+
+        var request = new ToolChatRequest
+        {
+            Model = "claude-sonnet-5-5",
+            Messages = new[] { ChatMessage.User("work") },
+            ContextManagement = contextManagement,
+            Betas = new[] { ClaudePayloads.ContextManagementBeta } // already present: should not duplicate
+        };
+
+        JObject body = ClaudePayloads.BuildBody(request);
+        var edits = (JArray)body["context_management"]!["edits"]!;
+        edits.Should().HaveCount(3);
+
+        edits[0]["type"]!.Value<string>().Should().Be("clear_thinking_20251015");
+        edits[0]["keep"]!["type"]!.Value<string>().Should().Be("thinking_turns");
+        edits[0]["keep"]!["value"]!.Value<int>().Should().Be(2);
+
+        edits[1]["type"]!.Value<string>().Should().Be("clear_tool_uses_20250919");
+        edits[1]["trigger"]!["type"]!.Value<string>().Should().Be("input_tokens");
+        edits[1]["trigger"]!["value"]!.Value<int>().Should().Be(80_000);
+        edits[1]["keep"]!["type"]!.Value<string>().Should().Be("tool_uses");
+        edits[1]["keep"]!["value"]!.Value<int>().Should().Be(4);
+        edits[1]["clear_at_least"]!["type"]!.Value<string>().Should().Be("input_tokens");
+        edits[1]["clear_at_least"]!["value"]!.Value<int>().Should().Be(10_000);
+        edits[1]["exclude_tools"]!.Values<string>().Should().Equal("memory", "get_weather");
+        edits[1]["clear_tool_inputs"]!.Value<bool>().Should().BeTrue();
+
+        edits[2]["type"]!.Value<string>().Should().Be("compact_20260112");
+        edits[2]["trigger"]!["type"]!.Value<string>().Should().Be("input_tokens");
+        edits[2]["trigger"]!["value"]!.Value<int>().Should().Be(150_000);
+        edits[2]["instructions"]!.Value<string>().Should().Be("Preserve active file paths and open tasks.");
+        edits[2]["pause_after_compaction"]!.Value<bool>().Should().BeTrue();
+
+        IReadOnlyList<string> betas = ClaudePayloads.Betas(request);
+        betas.Should().Equal(ClaudePayloads.ContextManagementBeta, ClaudePayloads.CompactionBeta);
+
+        // Verify streaming request (via ToolChatSession + ToolChatClient.Clone) preserves ContextManagement, SystemBlocks, and betas.
+        var handler = new ScriptedHandler(_ => Sse(EndTurnStream("ok")));
+        using var client = NewClient(handler);
+        var session = new ToolChatSession(client, new ToolChatSessionOptions
+        {
+            Model = "claude-sonnet-5-5",
+            SystemBlocks = new[]
+            {
+                new SystemBlock("Static", CacheControl: true),
+                new SystemBlock("Dynamic", CacheControl: false)
+            },
+            ContextManagement = new ContextManagementConfig(ContextManagementEdit.ClearToolUses(triggerInputTokens: 60_000))
+        }, new FakeExecutor());
+
+        await Drain(session.SendAsync("go"));
+
+        HttpRequestMessage sent = handler.Requests.Single();
+        sent.Headers.GetValues("anthropic-beta").Single().Should().Be(ClaudePayloads.ContextManagementBeta);
+        handler.Bodies.Single()["context_management"]!["edits"]![0]!["type"]!.Value<string>().Should().Be("clear_tool_uses_20250919");
+        handler.Bodies.Single()["system"]!.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public void StreamParser_PreservesCompactionDeltaContentForReplay()
+    {
+        var parser = new ClaudeStreamParser();
+        parser.Feed(null, "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":100}}}");
+        parser.Feed(null, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}");
+        parser.Feed(null, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"compaction_delta\",\"content\":\"Summary of prior turns.\"}}");
+        parser.Feed(null, "{\"type\":\"content_block_stop\",\"index\":0}");
+        parser.Feed(null, "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+        parser.Feed(null, "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Continuing.\"}}");
+        parser.Feed(null, "{\"type\":\"content_block_stop\",\"index\":1}");
+        parser.Feed(null, "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}");
+        parser.Feed(null, "{\"type\":\"message_stop\"}");
+
+        ToolChatResponse response = parser.Completed!;
+        response.Message.Blocks.Should().HaveCount(2);
+        response.Message.Blocks[0]["type"]!.Value<string>().Should().Be("compaction");
+        response.Message.Blocks[0]["content"]!.Value<string>().Should().Be("Summary of prior turns.");
+        response.Text.Should().Be("Continuing.");
+    }
+
+    [Fact]
+    public void BuildBody_ContextManagementEdgeCases_EmptyCustomAndToolUsesTrigger()
+    {
+        // Empty config emits nothing and adds no betas.
+        var emptyRequest = new ToolChatRequest
+        {
+            Model = "m",
+            Messages = new[] { ChatMessage.User("x") },
+            ContextManagement = new ContextManagementConfig()
+        };
+        ClaudePayloads.BuildBody(emptyRequest)["context_management"].Should().BeNull();
+        ClaudePayloads.Betas(emptyRequest).Should().BeEmpty();
+
+        // ClearToolUses with tool_uses trigger, ClearThinking default ("all"), and Custom edit.
+        var customRequest = new ToolChatRequest
+        {
+            Model = "m",
+            Messages = new[] { ChatMessage.User("x") },
+            ContextManagement = new ContextManagementConfig(
+                ContextManagementEdit.ClearThinking(),
+                ContextManagementEdit.ClearToolUses(triggerToolUses: 12),
+                ContextManagementEdit.Custom("future_edit_20270101", new JObject { ["threshold"] = 42 }, requiredBeta: "future-beta-2027"))
+        };
+        JObject body = ClaudePayloads.BuildBody(customRequest);
+        var edits = (JArray)body["context_management"]!["edits"]!;
+        edits[0]["keep"]!.Value<string>().Should().Be("all");
+        edits[1]["trigger"]!["type"]!.Value<string>().Should().Be("tool_uses");
+        edits[1]["trigger"]!["value"]!.Value<int>().Should().Be(12);
+        edits[2]["type"]!.Value<string>().Should().Be("future_edit_20270101");
+        edits[2]["threshold"]!.Value<int>().Should().Be(42);
+        ClaudePayloads.Betas(customRequest).Should().Equal(ClaudePayloads.ContextManagementBeta, "future-beta-2027");
+
+        Action invalidTrigger = () => ContextManagementEdit.ClearToolUses(triggerInputTokens: 1000, triggerToolUses: 5);
+        invalidTrigger.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void BuildBody_ToolDefinitionCacheTtlOverride_TakesPrecedenceOverRequestCacheTtl()
+    {
+        var toolWith1h = new ToolDefinition(
+            "pinned_tool", "Pinned.",
+            JObject.Parse("{\"type\":\"object\",\"properties\":{}}"))
+        {
+            CacheBreakpoint = true,
+            CacheTtl = "1h"
+        };
+
+        JObject body = ClaudePayloads.BuildBody(new ToolChatRequest
+        {
+            Model = "m",
+            Messages = new[] { ChatMessage.User("x") },
+            Tools = new[] { toolWith1h, Weather },
+            CacheTtl = "5m"
+        });
+
+        var tools = (JArray)body["tools"]!;
+        JToken.DeepEquals(tools[0]["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "1h" }).Should().BeTrue();
+        JToken.DeepEquals(tools[1]["cache_control"], new JObject { ["type"] = "ephemeral", ["ttl"] = "5m" }).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task Session_DynamicSystemAndAutomaticCachingRestore_ClearsRestoredBreakpoints()
+    {
+        var handler = new ScriptedHandler(
+            _ => Sse(EndTurnStream("Turn 1.")),
+            _ => Sse(EndTurnStream("Turn 2.")));
+        using var client = NewClient(handler);
+        var options = new ToolChatSessionOptions
+        {
+            Model = "m",
+            System = "Frozen static system.",
+            DynamicSystem = "Now: 10:00",
+            AutomaticCaching = true
+        };
+        var session = new ToolChatSession(client, options, new FakeExecutor());
+        session.Restore(new[]
+        {
+            ChatMessage.User("earlier", cacheBreakpoint: true),
+            ChatMessage.Assistant(new[] { new JObject { ["type"] = "text", ["text"] = "earlier reply" } })
+        });
+
+        await Drain(session.SendAsync("next"));
+        options.DynamicSystem = "Now: 10:05";
+        await Drain(session.SendAsync("after"));
+
+        var turn1System = (JArray)handler.Bodies[0]["system"]!;
+        turn1System[0]["text"]!.Value<string>().Should().Be("Frozen static system.");
+        turn1System[0]["cache_control"]!["type"]!.Value<string>().Should().Be("ephemeral");
+        turn1System[1]["text"]!.Value<string>().Should().Be("Now: 10:00");
+        turn1System[1]["cache_control"].Should().BeNull();
+        handler.Bodies[0]["messages"]![0]!["content"]![0]!["cache_control"].Should().BeNull("restored breakpoint is cleared in automatic caching mode");
+        handler.Bodies[0]["cache_control"]!["type"]!.Value<string>().Should().Be("ephemeral");
+
+        var turn2System = (JArray)handler.Bodies[1]["system"]!;
+        turn2System[1]["text"]!.Value<string>().Should().Be("Now: 10:05");
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────────

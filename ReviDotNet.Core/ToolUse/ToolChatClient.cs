@@ -278,11 +278,13 @@ public sealed class ToolChatClient : IDisposable
 
     private static ToolChatRequest Clone(ToolChatRequest r, bool stream) => new()
     {
-        Model = r.Model, System = r.System, CacheSystem = r.CacheSystem, Messages = r.Messages, Tools = r.Tools,
-        CacheTools = r.CacheTools, Thinking = r.Thinking, Effort = r.Effort, ShowThinking = r.ShowThinking,
-        MaxTokens = r.MaxTokens, StopSequences = r.StopSequences, ToolChoice = r.ToolChoice,
-        DisableParallelToolUse = r.DisableParallelToolUse, OutputSchema = r.OutputSchema, Betas = r.Betas,
-        UseRefusalFallbacks = r.UseRefusalFallbacks, UserId = r.UserId, Stream = stream
+        Model = r.Model, System = r.System, DynamicSystem = r.DynamicSystem, SystemBlocks = r.SystemBlocks,
+        CacheSystem = r.CacheSystem, Messages = r.Messages, Tools = r.Tools, CacheTools = r.CacheTools,
+        CacheTtl = r.CacheTtl, AutomaticCaching = r.AutomaticCaching, Thinking = r.Thinking, Effort = r.Effort,
+        ShowThinking = r.ShowThinking, MaxTokens = r.MaxTokens, StopSequences = r.StopSequences,
+        ToolChoice = r.ToolChoice, DisableParallelToolUse = r.DisableParallelToolUse, OutputSchema = r.OutputSchema,
+        Betas = r.Betas, UseRefusalFallbacks = r.UseRefusalFallbacks, UserId = r.UserId,
+        ContextManagement = r.ContextManagement, Stream = stream
     };
 
     private static string Truncate(string text) => text.Length <= 2000 ? text : text[..2000] + "…";
