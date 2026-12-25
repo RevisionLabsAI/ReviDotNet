@@ -41,6 +41,13 @@ public sealed class ChatMessage
     public static ChatMessage User(string text, bool cacheBreakpoint = false)
         => new("user", new[] { TextBlock(text, cacheBreakpoint) });
 
+    /// <summary>A user message with one text block and an optional cache TTL.</summary>
+    /// <param name="text">The text.</param>
+    /// <param name="cacheBreakpoint">Whether to mark the block as a prompt-cache breakpoint.</param>
+    /// <param name="cacheTtl">Optional cache TTL (for example <c>"5m"</c> or <c>"1h"</c>) when <paramref name="cacheBreakpoint"/> is true.</param>
+    public static ChatMessage User(string text, bool cacheBreakpoint, string? cacheTtl)
+        => new("user", new[] { TextBlock(text, cacheBreakpoint, cacheTtl) });
+
     /// <summary>A user message with text and inline base64 images.</summary>
     public static ChatMessage User(string text, IEnumerable<(string MediaType, string Base64)> images)
     {
@@ -111,10 +118,13 @@ public sealed class ChatMessage
     public bool HasToolUses => _blocks.Any(b => (string?)b["type"] == "tool_use");
 
     /// <summary>Adds a prompt-cache breakpoint to the last block.</summary>
-    public void MarkCacheBreakpoint()
+    public void MarkCacheBreakpoint() => MarkCacheBreakpoint(null);
+
+    /// <summary>Adds a prompt-cache breakpoint with an optional TTL (for example <c>"5m"</c> or <c>"1h"</c>) to the last block.</summary>
+    public void MarkCacheBreakpoint(string? ttl)
     {
         if (_blocks.Count == 0) return;
-        _blocks[^1]["cache_control"] = new JObject { ["type"] = "ephemeral" };
+        _blocks[^1]["cache_control"] = CacheControl(ttl);
     }
 
     /// <summary>Removes any cache breakpoint from the message's blocks.</summary>
@@ -123,10 +133,17 @@ public sealed class ChatMessage
         foreach (JObject block in _blocks) block.Remove("cache_control");
     }
 
-    internal static JObject TextBlock(string text, bool cacheBreakpoint)
+    internal static JObject CacheControl(string? ttl = null)
+    {
+        var control = new JObject { ["type"] = "ephemeral" };
+        if (!string.IsNullOrWhiteSpace(ttl)) control["ttl"] = ttl;
+        return control;
+    }
+
+    internal static JObject TextBlock(string text, bool cacheBreakpoint, string? cacheTtl = null)
     {
         var block = new JObject { ["type"] = "text", ["text"] = text ?? string.Empty };
-        if (cacheBreakpoint) block["cache_control"] = new JObject { ["type"] = "ephemeral" };
+        if (cacheBreakpoint) block["cache_control"] = CacheControl(cacheTtl);
         return block;
     }
 

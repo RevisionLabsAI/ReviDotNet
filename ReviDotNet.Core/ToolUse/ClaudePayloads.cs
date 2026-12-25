@@ -17,6 +17,12 @@ public static class ClaudePayloads
     /// <summary>The beta flag for server-side refusal fallbacks in their routing-by-category form.</summary>
     public const string RefusalFallbackBeta = "server-side-fallback-2026-07-01";
 
+    /// <summary>The beta flag for server-side context editing (<c>clear_tool_uses_20250919</c>, <c>clear_thinking_20251015</c>).</summary>
+    public const string ContextManagementBeta = "context-management-2025-06-27";
+
+    /// <summary>The beta flag for server-side conversation compaction (<c>compact_20260112</c>).</summary>
+    public const string CompactionBeta = "compact-2026-01-12";
+
     /// <summary>The API version header value every request carries.</summary>
     public const string ApiVersion = "2023-06-01";
 
@@ -29,11 +35,12 @@ public static class ClaudePayloads
             ["max_tokens"] = request.MaxTokens
         };
 
-        if (!string.IsNullOrEmpty(request.System))
-        {
-            var block = ChatMessage.TextBlock(request.System!, request.CacheSystem);
-            body["system"] = new JArray(block);
-        }
+        if (request.AutomaticCaching)
+            body["cache_control"] = ChatMessage.CacheControl(request.CacheTtl);
+
+        JArray? system = BuildSystem(request);
+        if (system is { Count: > 0 })
+            body["system"] = system;
 
         var tools = new JArray();
         for (int i = 0; i < request.Tools.Count; i++)
@@ -41,7 +48,7 @@ public static class ClaudePayloads
             ToolDefinition tool = request.Tools[i];
             JObject entry = ToolEntry(tool);
             bool breakpoint = tool.CacheBreakpoint || (request.CacheTools && i == request.Tools.Count - 1);
-            if (breakpoint) entry["cache_control"] = new JObject { ["type"] = "ephemeral" };
+            if (breakpoint) entry["cache_control"] = ChatMessage.CacheControl(tool.CacheTtl ?? request.CacheTtl);
             tools.Add(entry);
         }
         if (tools.Count > 0)
@@ -53,7 +60,7 @@ public static class ClaudePayloads
                 body["tool_choice"] = new JObject { ["type"] = "auto", ["disable_parallel_tool_use"] = true };
         }
 
-        body["messages"] = new JArray(request.Messages.Select(m => m.ToJson()));
+        body["messages"] = BuildMessages(request);
 
         switch (request.Thinking)
         {
@@ -86,6 +93,9 @@ public static class ClaudePayloads
         if (!string.IsNullOrEmpty(request.UserId))
             body["metadata"] = new JObject { ["user_id"] = request.UserId };
 
+        if (request.ContextManagement is { Edits.Count: > 0 } cm)
+            body["context_management"] = cm.ToJson();
+
         if (request.Stream) body["stream"] = true;
 
         return body;
@@ -96,7 +106,62 @@ public static class ClaudePayloads
     {
         var betas = new List<string>(request.Betas);
         if (request.UseRefusalFallbacks && !betas.Contains(RefusalFallbackBeta)) betas.Add(RefusalFallbackBeta);
+        if (request.ContextManagement is { Edits.Count: > 0 } cm)
+        {
+            foreach (ContextManagementEdit edit in cm.Edits)
+            {
+                if (!string.IsNullOrWhiteSpace(edit.RequiredBeta) && !betas.Contains(edit.RequiredBeta))
+                    betas.Add(edit.RequiredBeta);
+            }
+        }
         return betas;
+    }
+
+    private static JArray? BuildSystem(ToolChatRequest request)
+    {
+        if (request.SystemBlocks is { Count: > 0 })
+        {
+            var blocks = new JArray();
+            foreach (SystemBlock block in request.SystemBlocks)
+            {
+                if (string.IsNullOrEmpty(block.Text)) continue;
+                blocks.Add(ChatMessage.TextBlock(block.Text, block.CacheControl, block.CacheTtl ?? request.CacheTtl));
+            }
+            return blocks.Count > 0 ? blocks : null;
+        }
+
+        var legacy = new JArray();
+        if (!string.IsNullOrEmpty(request.System))
+            legacy.Add(ChatMessage.TextBlock(request.System!, request.CacheSystem, request.CacheTtl));
+        if (!string.IsNullOrEmpty(request.DynamicSystem))
+            legacy.Add(ChatMessage.TextBlock(request.DynamicSystem!, cacheBreakpoint: false));
+        return legacy.Count > 0 ? legacy : null;
+    }
+
+    private static JArray BuildMessages(ToolChatRequest request)
+    {
+        var messages = new JArray();
+        bool hasDefaultTtl = !string.IsNullOrWhiteSpace(request.CacheTtl);
+        foreach (ChatMessage message in request.Messages)
+        {
+            JObject wire = message.ToJson();
+            if (wire["content"] is JArray content)
+            {
+                foreach (JObject block in content.OfType<JObject>())
+                {
+                    if (request.AutomaticCaching)
+                    {
+                        block.Remove("cache_control");
+                    }
+                    else if (hasDefaultTtl && block["cache_control"] is JObject cc && cc["ttl"] is null)
+                    {
+                        cc["ttl"] = request.CacheTtl;
+                    }
+                }
+            }
+            messages.Add(wire);
+        }
+        return messages;
     }
 
     private static JObject ToolEntry(ToolDefinition tool)

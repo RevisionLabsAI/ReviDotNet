@@ -34,6 +34,12 @@ public enum ToolChoiceMode
     None
 }
 
+/// <summary>One text block in the top-level <c>system</c> prompt array.</summary>
+/// <param name="Text">The block text.</param>
+/// <param name="CacheControl">Whether to put a prompt-cache breakpoint on this block.</param>
+/// <param name="CacheTtl">Optional per-block cache TTL (for example <c>"5m"</c> or <c>"1h"</c>); defaults to <see cref="ToolChatRequest.CacheTtl"/> when null.</param>
+public sealed record SystemBlock(string Text, bool CacheControl = false, string? CacheTtl = null);
+
 /// <summary>One request to a tool-capable chat model.</summary>
 public sealed class ToolChatRequest
 {
@@ -43,7 +49,21 @@ public sealed class ToolChatRequest
     /// <summary>The top-level system prompt. Keep it stable so the prefix caches.</summary>
     public string? System { get; init; }
 
-    /// <summary>Whether to put a cache breakpoint after the system prompt.</summary>
+    /// <summary>
+    /// Optional uncached dynamic system prompt block appended after <see cref="System"/>. Useful for
+    /// per-turn context that should stay out of the cached static prefix. Ignored when
+    /// <see cref="SystemBlocks"/> is non-empty.
+    /// </summary>
+    public string? DynamicSystem { get; init; }
+
+    /// <summary>
+    /// Optional ordered list of system text blocks with per-block <see cref="SystemBlock.CacheControl"/>
+    /// and optional <see cref="SystemBlock.CacheTtl"/> settings. When non-empty, takes precedence over
+    /// <see cref="System"/> and <see cref="DynamicSystem"/>.
+    /// </summary>
+    public IReadOnlyList<SystemBlock>? SystemBlocks { get; init; }
+
+    /// <summary>Whether to put a cache breakpoint after <see cref="System"/>.</summary>
     public bool CacheSystem { get; init; } = true;
 
     /// <summary>The conversation so far, oldest first.</summary>
@@ -54,6 +74,19 @@ public sealed class ToolChatRequest
 
     /// <summary>Whether to put a cache breakpoint after the last tool.</summary>
     public bool CacheTools { get; init; } = true;
+
+    /// <summary>
+    /// Optional prompt-cache time-to-live (for example <c>"5m"</c> or <c>"1h"</c>). When null or blank,
+    /// <c>cache_control</c> blocks omit <c>ttl</c> and use the provider's default (5 minutes).
+    /// </summary>
+    public string? CacheTtl { get; init; }
+
+    /// <summary>
+    /// When true, emits a top-level <c>cache_control</c> object on the Messages request body and omits
+    /// per-message <c>cache_control</c> breakpoints so Anthropic's automatic caching advances the
+    /// conversation breakpoint cleanly. Default false.
+    /// </summary>
+    public bool AutomaticCaching { get; init; }
 
     /// <summary>The thinking mode.</summary>
     public ThinkingMode Thinking { get; init; } = ThinkingMode.Adaptive;
@@ -100,6 +133,13 @@ public sealed class ToolChatRequest
 
     /// <summary>Opaque metadata the provider stores with the request (<c>metadata.user_id</c>).</summary>
     public string? UserId { get; init; }
+
+    /// <summary>
+    /// Optional Anthropic <c>context_management</c> configuration (server-side tool-result clearing,
+    /// thinking clearing, or compaction). Required beta headers are added automatically by
+    /// <see cref="ClaudePayloads.Betas"/>.
+    /// </summary>
+    public ContextManagementConfig? ContextManagement { get; init; }
 
     /// <summary>Whether to stream. Set by the client for the streaming call.</summary>
     internal bool Stream { get; init; }

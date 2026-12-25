@@ -55,11 +55,30 @@ public sealed class ToolChatSessionOptions
     /// <summary>The model id.</summary>
     public required string Model { get; set; }
 
-    /// <summary>The system prompt. Keep it stable; put per-turn facts in a system note instead.</summary>
+    /// <summary>The system prompt. Keep it stable; put per-turn facts in a system note or <see cref="DynamicSystem"/> instead.</summary>
     public string? System { get; set; }
+
+    /// <summary>
+    /// Optional uncached dynamic system prompt block appended after <see cref="System"/>. Ignored when
+    /// <see cref="SystemBlocks"/> is non-empty.
+    /// </summary>
+    public string? DynamicSystem { get; set; }
+
+    /// <summary>
+    /// Optional ordered list of system text blocks with per-block <see cref="SystemBlock.CacheControl"/>
+    /// and optional <see cref="SystemBlock.CacheTtl"/> settings. When non-empty, takes precedence over
+    /// <see cref="System"/> and <see cref="DynamicSystem"/>.
+    /// </summary>
+    public IReadOnlyList<SystemBlock>? SystemBlocks { get; set; }
+
+    /// <summary>Whether to put a cache breakpoint after <see cref="System"/>. Default true.</summary>
+    public bool CacheSystem { get; set; } = true;
 
     /// <summary>The tools, in a stable order.</summary>
     public IReadOnlyList<ToolDefinition> Tools { get; set; } = Array.Empty<ToolDefinition>();
+
+    /// <summary>Whether to put a cache breakpoint after the last tool. Default true.</summary>
+    public bool CacheTools { get; set; } = true;
 
     /// <summary>The thinking mode.</summary>
     public ThinkingMode Thinking { get; set; } = ThinkingMode.Adaptive;
@@ -88,8 +107,27 @@ public sealed class ToolChatSessionOptions
     /// <summary>Whether tool calls of one message run concurrently. Default true.</summary>
     public bool ParallelTools { get; set; } = true;
 
-    /// <summary>Whether the latest user message carries a cache breakpoint, so the next turn reuses the whole history. Default true.</summary>
+    /// <summary>Whether the latest user message (or trailing system note) carries a cache breakpoint, so the next turn reuses the whole history. Default true.</summary>
     public bool CacheConversation { get; set; } = true;
+
+    /// <summary>
+    /// Optional prompt-cache time-to-live (for example <c>"5m"</c> or <c>"1h"</c>). When null or blank,
+    /// <c>cache_control</c> blocks omit <c>ttl</c> and use the provider's default (5 minutes).
+    /// </summary>
+    public string? CacheTtl { get; set; }
+
+    /// <summary>
+    /// When true and <see cref="CacheConversation"/> is true, emits a top-level <c>cache_control</c>
+    /// object on the Messages request body and omits per-message <c>cache_control</c> breakpoints.
+    /// Default false.
+    /// </summary>
+    public bool AutomaticCaching { get; set; }
+
+    /// <summary>
+    /// Optional Anthropic <c>context_management</c> configuration (server-side tool-result clearing,
+    /// thinking clearing, or compaction).
+    /// </summary>
+    public ContextManagementConfig? ContextManagement { get; set; }
 
     /// <summary>When true the model may call at most one tool per message.</summary>
     public bool DisableParallelToolUse { get; set; }
@@ -181,9 +219,15 @@ public sealed class ToolChatSession
                 userMessage = new ChatMessage("user", combined);
                 ClearPending();
             }
-            PlaceCacheBreakpoint(userMessage);
             _messages.Add(userMessage);
-            if (!string.IsNullOrWhiteSpace(systemNote)) _messages.Add(ChatMessage.SystemNote(systemNote!));
+            ChatMessage breakpointTarget = userMessage;
+            if (!string.IsNullOrWhiteSpace(systemNote))
+            {
+                var note = ChatMessage.SystemNote(systemNote!);
+                _messages.Add(note);
+                breakpointTarget = note;
+            }
+            PlaceCacheBreakpoint(breakpointTarget);
             LastTurnUsage = ChatUsage.Zero;
             await foreach (ToolChatEvent e in RunLoopAsync(cancellationToken)) yield return e;
         }
@@ -359,8 +403,14 @@ public sealed class ToolChatSession
     {
         Model = Options.Model,
         System = Options.System,
+        DynamicSystem = Options.DynamicSystem,
+        SystemBlocks = Options.SystemBlocks,
+        CacheSystem = Options.CacheSystem,
         Messages = _messages.ToList(),
         Tools = Options.Tools,
+        CacheTools = Options.CacheTools,
+        CacheTtl = Options.CacheTtl,
+        AutomaticCaching = Options.AutomaticCaching && Options.CacheConversation,
         Thinking = Options.Thinking,
         Effort = Options.Effort,
         ShowThinking = Options.ShowThinking,
@@ -368,17 +418,23 @@ public sealed class ToolChatSession
         Betas = Options.Betas,
         UseRefusalFallbacks = Options.UseRefusalFallbacks,
         UserId = Options.UserId,
+        ContextManagement = Options.ContextManagement,
         DisableParallelToolUse = Options.DisableParallelToolUse
     };
 
     private void PlaceCacheBreakpoint(ChatMessage newest)
     {
         if (!Options.CacheConversation) return;
-        // One moving breakpoint on the newest user message: earlier breakpoints are dropped so the
-        // request never exceeds the provider's limit of four, and the prefix up to the previous
-        // breakpoint still matches the cache.
-        foreach (ChatMessage m in _messages) if (m.Role == "user") m.ClearCacheBreakpoint();
-        newest.MarkCacheBreakpoint();
+        // Clear every earlier per-message breakpoint (user messages and mid-conversation system
+        // notes) so explicit breakpoints never accumulate past the provider's limit of four, and
+        // automatic-caching requests never carry stray per-message breakpoints.
+        foreach (ChatMessage m in _messages) m.ClearCacheBreakpoint();
+        if (Options.AutomaticCaching)
+        {
+            newest.ClearCacheBreakpoint();
+            return;
+        }
+        newest.MarkCacheBreakpoint(Options.CacheTtl);
     }
 
     private string LastAssistantText()
