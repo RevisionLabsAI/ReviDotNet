@@ -5,6 +5,7 @@
 // ===================================================================
 
 using System.Collections.Generic;
+using System.Linq;
 using FluentAssertions;
 using Newtonsoft.Json.Linq;
 using Revi;
@@ -141,6 +142,55 @@ public class PayloadTransformerGuidanceTests
         Dictionary<string, object> claude = transformer.TransformToClaudePayload(payload);
 
         claude.Should().NotContainKey("output_config");
+    }
+
+    [Fact]
+    public void Claude_TrailingAssistantMessage_AppendsUserContinuation_AndMergesConsecutiveRoles()
+    {
+        Dictionary<string, object> payload = new()
+        {
+            ["messages"] = new List<Message>
+            {
+                new("system", "State 2 instructions"),
+                new("user", "topic A"),
+                new("user", "extra context"),
+                new("assistant", "{\"signal\":\"QUERIES_READY\"}"),
+                new("assistant", "{\"signal\":\"CONTINUE\"}")
+            }
+        };
+
+        Dictionary<string, object> claude = Transformer(Protocol.Claude).TransformToClaudePayload(payload);
+        var msgs = ((List<object>)claude["messages"]).Cast<Dictionary<string, object>>().ToList();
+
+        msgs.Should().HaveCount(3);
+        msgs[0]["role"].Should().Be("user");
+        ((List<object>)msgs[0]["content"]).Should().HaveCount(2);
+        msgs[1]["role"].Should().Be("assistant");
+        ((List<object>)msgs[1]["content"]).Should().HaveCount(2);
+        msgs[2]["role"].Should().Be("user");
+        claude["fallbacks"].Should().Be("default");
+
+        var systemBlocks = ((List<object>)claude["system"]).Cast<Dictionary<string, object>>().ToList();
+        systemBlocks.Should().ContainSingle();
+        systemBlocks[0].Should().ContainKey("cache_control");
+
+        // Sliding cache breakpoints on conv[^3] (msgs[0]) and conv[^1] (msgs[2]) -> 3 total breakpoints.
+        var firstMsgBlocks = ((List<object>)msgs[0]["content"]).Cast<Dictionary<string, object>>().ToList();
+        firstMsgBlocks[^1].Should().ContainKey("cache_control");
+        var lastMsgBlocks = ((List<object>)msgs[2]["content"]).Cast<Dictionary<string, object>>().ToList();
+        lastMsgBlocks[^1].Should().ContainKey("cache_control");
+    }
+
+    [Fact]
+    public void AgentStepSchema_OmitsThinkingField_ToAvoidClaudeReasoningExtractionRefusals()
+    {
+        JObject schema = JObject.Parse(AgentStepSchema.Schema);
+        var props = (JObject)schema["properties"]!;
+        props.Should().ContainKey("signal");
+        props.Should().ContainKey("tool_calls");
+        props.Should().ContainKey("content");
+        props.Should().NotContainKey("thinking",
+            "asking Claude 5.x for a JSON thinking/reasoning field trips its reasoning_extraction classifier");
     }
 
     // ==========

@@ -15,6 +15,9 @@ public static class AgentStepSchema
     /// <summary>
     /// JSON Schema (draft-07) for AgentStepResponse.
     /// Passed as guidanceString when calling inference with GuidanceType.Json.
+    /// Deliberately omits a JSON <c>thinking</c> field: models with native adaptive thinking (such as
+    /// Claude 5.x) reason in provider-native thinking blocks and trip anti-distillation
+    /// <c>reasoning_extraction</c> classifiers when asked to serialize reasoning into a JSON property.
     /// </summary>
     public static readonly string Schema = """
         {
@@ -40,11 +43,7 @@ public static class AgentStepSchema
             },
             "content": {
               "type": "string",
-              "description": "Main reasoning or output text for this step."
-            },
-            "thinking": {
-              "type": ["string", "null"],
-              "description": "Optional extended reasoning surfaced separately from content for trace visibility. Null when not used."
+              "description": "Main output text or status message for this step."
             }
           },
           "additionalProperties": false

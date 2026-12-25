@@ -319,6 +319,11 @@ public class PayloadTransformer
             }
         }
 
+        // Enable Anthropic's server-side refusal fallback routing (paired with the
+        // server-side-fallback-2026-07-01 beta header on InferClient) so benign research prompts
+        // that trip an aggressive safety classifier degrade cleanly instead of returning empty refusals.
+        outPayload["fallbacks"] = "default";
+
         // Stream flag
         if (payload.TryGetValue("stream", out var streamObj))
             outPayload["stream"] = streamObj;
@@ -338,12 +343,25 @@ public class PayloadTransformer
         }
         else if (payload.TryGetValue("messages", out var messagesObj) && messagesObj is List<Message> messages)
         {
-            // Extract optional system message
-            string? systemText = messages.FirstOrDefault(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))?.Content;
+            // Extract optional system message(s). Join if more than one was provided so none is dropped,
+            // and emit as a cacheable content block so repeated multi-step agent turns reuse the system prefix.
+            string systemText = string.Join("\n\n", messages
+                .Where(m => string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(m.Content))
+                .Select(m => m.Content));
             if (!string.IsNullOrWhiteSpace(systemText))
-                outPayload["system"] = systemText;
-            
-            var conv = new List<object>();
+            {
+                outPayload["system"] = new List<object>
+                {
+                    new Dictionary<string, object>
+                    {
+                        { "type", "text" },
+                        { "text", systemText },
+                        { "cache_control", new Dictionary<string, object> { { "type", "ephemeral" } } }
+                    }
+                };
+            }
+
+            var conv = new List<Dictionary<string, object>>();
             foreach (var m in messages)
             {
                 if (string.Equals(m.Role, "system", StringComparison.OrdinalIgnoreCase))
@@ -361,16 +379,73 @@ public class PayloadTransformer
                         });
                 if (contentBlocks.Count == 0)
                     contentBlocks.Add(new Dictionary<string, object> { { "type", "text" }, { "text", "(empty)" } });
-                conv.Add(new Dictionary<string, object>
+
+                // Merge consecutive same-role messages so Anthropic always sees alternating user/assistant turns.
+                if (conv.Count > 0 && string.Equals(conv[^1]["role"] as string, role, StringComparison.Ordinal))
                 {
-                    { "role", role },
-                    { "content", contentBlocks }
+                    ((List<object>)conv[^1]["content"]).AddRange(contentBlocks);
+                }
+                else
+                {
+                    conv.Add(new Dictionary<string, object>
+                    {
+                        { "role", role },
+                        { "content", contentBlocks }
+                    });
+                }
+            }
+
+            // Anthropic Messages API requires the conversation to begin with a user turn and — starting
+            // with Claude 4.6 / 5.x, where assistant message prefill was removed — end with a user turn.
+            // Multi-state agents routinely transition after an assistant step with no tool calls, leaving
+            // the history ending in "assistant" while the system prompt advances to the next state.
+            if (conv.Count == 0 || !string.Equals(conv[0]["role"] as string, "user", StringComparison.Ordinal))
+            {
+                conv.Insert(0, new Dictionary<string, object>
+                {
+                    { "role", "user" },
+                    { "content", new List<object> { new Dictionary<string, object> { { "type", "text" }, { "text", "Begin." } } } }
                 });
             }
-            outPayload["messages"] = conv;
+            if (string.Equals(conv[^1]["role"] as string, "assistant", StringComparison.Ordinal))
+            {
+                conv.Add(new Dictionary<string, object>
+                {
+                    { "role", "user" },
+                    { "content", new List<object> { new Dictionary<string, object> { { "type", "text" }, { "text", "Proceed with the current instructions." } } } }
+                });
+            }
+
+            // Mark sliding ephemeral prompt-cache breakpoints on conversation history (at most 2 here +
+            // 1 on system = 3 total, within Anthropic's 4-breakpoint limit). Marking both the penultimate
+            // user turn (conv[^3]) and the current tail (conv[^1]) yields deterministic cache hits across
+            // every step of a multi-turn research loop as tool results accumulate.
+            AttachEphemeralCacheControl(conv[^1]);
+            if (conv.Count >= 3)
+                AttachEphemeralCacheControl(conv[^3]);
+
+            outPayload["messages"] = conv.Cast<object>().ToList();
         }
         
         return outPayload;
+    }
+
+    private static void AttachEphemeralCacheControl(Dictionary<string, object> message)
+    {
+        if (!message.TryGetValue("content", out object? contentObj) || contentObj is not List<object> blocks || blocks.Count == 0)
+            return;
+        for (int i = blocks.Count - 1; i >= 0; i--)
+        {
+            if (blocks[i] is Dictionary<string, object> block &&
+                block.TryGetValue("type", out object? typeObj) &&
+                string.Equals(typeObj as string, "text", StringComparison.Ordinal) &&
+                block.TryGetValue("text", out object? textObj) &&
+                !string.IsNullOrWhiteSpace(textObj as string))
+            {
+                block["cache_control"] = new Dictionary<string, object> { { "type", "ephemeral" } };
+                return;
+            }
+        }
     }
 
     /// <summary>

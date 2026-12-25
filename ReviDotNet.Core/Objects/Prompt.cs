@@ -25,6 +25,12 @@ public class Prompt
     [JsonProperty("version"), RConfigProperty("information_version")]
     public int? Version { get; set; }
 
+    [JsonProperty("date-created"), RConfigProperty("information_date-created")]
+    public string? DateCreated { get; set; }
+
+    [JsonProperty("date-updated"), RConfigProperty("information_date-updated")]
+    public string? DateUpdated { get; set; }
+
     
     // Settings
     [JsonProperty("filter"), RConfigProperty("settings_filter")]

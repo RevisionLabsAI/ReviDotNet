@@ -354,7 +354,7 @@ namespace ReviDotNet.Analyzers
             bool rawMode = false;
 
             // Known keys for hygiene check
-            HashSet<string> infoKeys = new HashSet<string>(new[] { "name", "version" }, StringComparer.OrdinalIgnoreCase);
+            HashSet<string> infoKeys = new HashSet<string>(new[] { "name", "version", "date-created", "date-updated" }, StringComparer.OrdinalIgnoreCase);
             HashSet<string> settingsKeys = new HashSet<string>(new[]
             {
                 "filter", "chain-of-thought", "request-json", "guidance-schema-type", "require-valid-output",
