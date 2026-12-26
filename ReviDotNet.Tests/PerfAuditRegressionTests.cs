@@ -1204,15 +1204,18 @@ public sealed class PerfAuditRegressionTests
             new("DONE", [], "done")
         ];
 
-        bool toolSawCancel = false;
+        TaskCompletionSource toolSawCancel = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using AgentTestHarness harness = new(script, _ => AgentBuilder.FromText(agentText)!);
-        harness.RegisterTool(new SlowCancellableTool(() => toolSawCancel = true));
+        harness.RegisterTool(new SlowCancellableTool(() => toolSawCancel.TrySetResult()));
 
         Stopwatch sw = Stopwatch.StartNew();
         AgentResult result = await Agent.Run(harness.AgentName);
         sw.Stop();
 
-        toolSawCancel.Should().BeTrue("remaining state timeout must be linked into tool execution token");
+        // ExecuteToolAsync stops waiting via WaitAsync(toolToken) as soon as the deadline fires,
+        // so the cooperative tool's cancellation continuation may finish a tick after Agent.Run returns.
+        await toolSawCancel.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        toolSawCancel.Task.IsCompletedSuccessfully.Should().BeTrue("remaining state timeout must be linked into tool execution token");
         result.ExitReason.Should().Be(AgentExitReason.GuardrailViolation);
         sw.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(5));
     }

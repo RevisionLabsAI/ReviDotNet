@@ -382,6 +382,8 @@ internal class InferenceHttpClient : IDisposable
             {
                 if (claudeUsage.TryGetProperty("input_tokens", out var it)) result["input_tokens"] = it.GetInt32().ToString();
                 if (claudeUsage.TryGetProperty("output_tokens", out var ot)) result["output_tokens"] = ot.GetInt32().ToString();
+                if (claudeUsage.TryGetProperty("cache_creation_input_tokens", out var ccit)) result["cache_creation_input_tokens"] = ccit.GetInt32().ToString();
+                if (claudeUsage.TryGetProperty("cache_read_input_tokens", out var crit)) result["cache_read_input_tokens"] = crit.GetInt32().ToString();
             }
             if (data.TryGetValue("model", out var claudeModel)) result["model"] = claudeModel.GetString() ?? string.Empty;
             return result;

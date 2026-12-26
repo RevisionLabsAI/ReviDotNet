@@ -37,6 +37,18 @@ public class CompletionResult
     public int? InputTokens { get; set; }
 
     /// <summary>
+    /// Number of prompt tokens written into the provider's prompt cache (e.g. Anthropic
+    /// <c>cache_creation_input_tokens</c>). Null when the provider did not report cache writes.
+    /// </summary>
+    public int? CacheCreationInputTokens { get; set; }
+
+    /// <summary>
+    /// Number of prompt tokens served from the provider's prompt cache (e.g. Anthropic
+    /// <c>cache_read_input_tokens</c>). Null when the provider did not report cache reads.
+    /// </summary>
+    public int? CacheReadInputTokens { get; set; }
+
+    /// <summary>
     /// Number of output (completion) tokens as reported by the provider. Null if the provider did not return usage data.
     /// </summary>
     public int? OutputTokens { get; set; }

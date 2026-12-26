@@ -4,6 +4,7 @@
 //  See LICENSE.txt in the project root for full license information.
 // ===================================================================
 
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.Testing;
@@ -195,6 +196,33 @@ Proceed normally.
             };
 
             await AnalyzerTestHelper.RunAsync<PromptMetadataSchemaAnalyzer>(code, files);
+        }
+
+        [Fact]
+        public async Task NoDiagnostic_OnDateCreatedAndDateUpdatedMetadata()
+        {
+            string code = "class C { void M() {} }";
+            (string path, string content)[] files =
+            {
+                ("RConfigs/Prompts/Dated.pmt", @"[[information]]
+name = dated-prompt
+version = 2
+date-created = 9/28/2026
+date-updated = 12/25/2026
+
+[[_system]]
+You are fine.
+[[_instruction]]
+Proceed normally.
+")
+            };
+
+            await AnalyzerTestHelper.RunAsync<PromptMetadataSchemaAnalyzer>(code, files);
+
+            Dictionary<string, string> parsed = Revi.RConfigParser.ReadEmbedded(files[0].content);
+            Revi.Prompt prompt = Revi.Prompt.ToObject(parsed);
+            Assert.Equal("9/28/2026", prompt.DateCreated);
+            Assert.Equal("12/25/2026", prompt.DateUpdated);
         }
 
         // T11: guidance-schema-type = default is the skip sentinel — warn and steer to defer/disabled.

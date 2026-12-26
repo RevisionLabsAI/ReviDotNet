@@ -160,11 +160,14 @@ public class InferClient : IDisposable
             }
             else if (_config.Protocol == Protocol.Claude)
             {
-                // Anthropic uses x-api-key header and requires anthropic-version
+                // Anthropic uses x-api-key header, requires anthropic-version, and supports
+                // server-side refusal fallback routing via the refusal-fallback beta header.
                 if (!_httpClient.DefaultRequestHeaders.Contains("x-api-key"))
                     _httpClient.DefaultRequestHeaders.Add("x-api-key", _config.ApiKey);
                 if (!_httpClient.DefaultRequestHeaders.Contains("anthropic-version"))
                     _httpClient.DefaultRequestHeaders.Add("anthropic-version", "2023-06-01");
+                if (!_httpClient.DefaultRequestHeaders.Contains("anthropic-beta"))
+                    _httpClient.DefaultRequestHeaders.Add("anthropic-beta", Revi.ToolUse.ClaudePayloads.RefusalFallbackBeta);
             }
             else if (!_httpClient.DefaultRequestHeaders.Contains("Authorization"))
             {
@@ -412,13 +415,27 @@ public class InferClient : IDisposable
         string selected = serverResponse.GetValueOrDefault("text", "");
         string finishReason = serverResponse.GetValueOrDefault("finish_reason", "");
         int? inputTokens = serverResponse.TryGetValue("input_tokens", out string? itStr) && int.TryParse(itStr, out int itVal) ? itVal : null;
+        int? cacheCreationInputTokens = serverResponse.TryGetValue("cache_creation_input_tokens", out string? ccitStr) && int.TryParse(ccitStr, out int ccitVal) ? ccitVal : null;
+        int? cacheReadInputTokens = serverResponse.TryGetValue("cache_read_input_tokens", out string? critStr) && int.TryParse(critStr, out int critVal) ? critVal : null;
         int? outputTokens = serverResponse.TryGetValue("output_tokens", out string? otStr) && int.TryParse(otStr, out int otVal) ? otVal : null;
         string? model = serverResponse.TryGetValue("model", out string? m) && !string.IsNullOrEmpty(m) ? m : null;
         string? thinking = serverResponse.TryGetValue("thinking", out string? th) && !string.IsNullOrEmpty(th) ? th : null;
 
         outputs.Add(selected);
 
-        return new CompletionResult { FullPrompt = prompt, Outputs = outputs, Selected = selected, FinishReason = finishReason, InputTokens = inputTokens, OutputTokens = outputTokens, Model = model, Thinking = thinking };
+        return new CompletionResult
+        {
+            FullPrompt = prompt,
+            Outputs = outputs,
+            Selected = selected,
+            FinishReason = finishReason,
+            InputTokens = inputTokens,
+            CacheCreationInputTokens = cacheCreationInputTokens,
+            CacheReadInputTokens = cacheReadInputTokens,
+            OutputTokens = outputTokens,
+            Model = model,
+            Thinking = thinking
+        };
     }
     #endregion
     
