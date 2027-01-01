@@ -15,20 +15,40 @@ namespace Revi;
 /// - Reads an optional proxy list file once (idempotent <see cref="InitializeAsync"/>).
 /// - Keeps a thread-safe map of proxies by key.
 /// - Always exposes a "default" (no proxy) entry so callers can assume at least one key exists.
+/// - Tracks route health: a proxy reported unusable (407, refused tunnel) is left out of
+///   <see cref="GetProxyKeys"/> for a cooldown that doubles with each consecutive failure.
 ///
 /// SmartProxy support:
 /// You can add SmartProxy lines directly to the proxies file; the parser supports common formats.
-/// Examples (quotes optional when no spaces):
-///   - http://us.smartproxy.net:3120 smart-fbnkt3w1cg9f_area-US aoXLhvh83kaa8gxi
-///   - us.smartproxy.net:3120 "smart-fbnkt3w1cg9f_area-US" "aoXLhvh83kaa8gxi"
-///   - http://smart-fbnkt3w1cg9f_area-US:aoXLhvh83kaa8gxi@us.smartproxy.net:3120
+/// Examples (quotes optional when no spaces; never commit real credentials here):
+///   - http://proxy.example.net:3120 &lt;username&gt; &lt;password&gt;
+///   - proxy.example.net:3120 "&lt;username&gt;" "&lt;password&gt;"
+///   - http://&lt;username&gt;:&lt;password&gt;@proxy.example.net:3120
 /// Scheme defaults to http when omitted.
 /// </summary>
 public class ProxyManager : IProxyManager
 {
+    /// <summary>Cooldown after the first consecutive failure; doubles per further failure.</summary>
+    public static readonly TimeSpan BaseCooldown = TimeSpan.FromMinutes(10);
+
+    /// <summary>Longest cooldown a failing proxy is given before it is retried.</summary>
+    public static readonly TimeSpan MaxCooldown = TimeSpan.FromMinutes(60);
+
     private readonly ConcurrentDictionary<string, ProxyEntry> _proxies = new();
+    private readonly ConcurrentDictionary<string, ProxyHealthState> _health = new(StringComparer.Ordinal);
     private readonly object _initLock = new();
+    private readonly TimeProvider _timeProvider;
+    private readonly IReviLogger<ProxyManager>? _logger;
     private bool _initialized;
+
+    /// <summary>Creates an empty registry; call <see cref="InitializeAsync"/> to load proxies.</summary>
+    /// <param name="logger">Receives a warning when a proxy leaves rotation and a note when it recovers.</param>
+    /// <param name="timeProvider">Clock used for health cooldowns; the system clock when omitted.</param>
+    public ProxyManager(IReviLogger<ProxyManager>? logger = null, TimeProvider? timeProvider = null)
+    {
+        _logger = logger;
+        _timeProvider = timeProvider ?? TimeProvider.System;
+    }
 
     /// <summary>
     /// Initialize from an optional proxies file. Idempotent and thread-safe.
@@ -131,15 +151,162 @@ public class ProxyManager : IProxyManager
             // Always ensure default (no-proxy) key exists
             _proxies.TryAdd("default", new ProxyEntry { Key = "default" });
             _initialized = true;
+
+            List<string> configured = _proxies.Values.Where(p => p.Key != "default").Select(p => $"{p.Key} ({p.Endpoint})").ToList();
+            _logger?.LogInfo(configured.Count == 0
+                ? "Proxy registry loaded with no proxies; every proxied feature connects directly."
+                : $"Proxy registry loaded {configured.Count} proxy route(s): {string.Join(", ", configured)}.",
+                tags: "proxy,proxy-health");
             return Task.CompletedTask;
         }
     }
 
     /// <summary>
-    /// Returns all known proxy keys. "default" (no proxy) is listed first for predictability.
+    /// Returns the usable proxy keys. "default" (no proxy) is always present and listed first for
+    /// predictability; a proxy in a failure cooldown is left out until the cooldown ends.
     /// </summary>
     public IReadOnlyList<string> GetProxyKeys()
-        => _proxies.Keys.OrderBy(k => k == "default" ? 0 : 1).ToList();
+    {
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        return _proxies.Keys
+            .Where(k => k == "default" || !_health.TryGetValue(k, out ProxyHealthState? state) || !state.IsCoolingDown(now))
+            .OrderBy(k => k == "default" ? 0 : 1)
+            .ToList();
+    }
+
+    /// <inheritdoc />
+    public bool ReportProxyFailure(string? key, string reason)
+    {
+        if (string.IsNullOrWhiteSpace(key) || key == "default" || !_proxies.ContainsKey(key)) return false;
+        ProxyHealthState state = _health.GetOrAdd(key, _ => new ProxyHealthState());
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        bool tookOut = state.RecordFailure(now, reason);
+        if (tookOut)
+        {
+            // Logged once per transition, not per failed request, so a dead proxy cannot flood the log.
+            ProxyHealthSnapshot snapshot = state.Snapshot(key, _proxies[key].Endpoint, now);
+            _logger?.LogWarning(
+                $"Proxy '{key}' ({snapshot.Endpoint}) taken out of rotation until {snapshot.CooldownUntil:O}: {reason}. " +
+                $"Failure streak {snapshot.ConsecutiveFailures}; requests use the remaining routes or go direct.",
+                tags: "proxy,proxy-health");
+        }
+        return tookOut;
+    }
+
+    /// <inheritdoc />
+    public bool ReportProxySuccess(string? key)
+    {
+        if (string.IsNullOrWhiteSpace(key) || key == "default" || !_proxies.ContainsKey(key)) return false;
+        ProxyHealthState state = _health.GetOrAdd(key, _ => new ProxyHealthState());
+        bool recovered = state.RecordSuccess(_timeProvider.GetUtcNow());
+        if (recovered)
+        {
+            _logger?.LogInfo($"Proxy '{key}' ({_proxies[key].Endpoint}) is working again and back in rotation.", tags: "proxy,proxy-health");
+        }
+        return recovered;
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyList<ProxyHealthSnapshot> GetProxyHealth()
+    {
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        List<ProxyHealthSnapshot> snapshots = [];
+        foreach (KeyValuePair<string, ProxyEntry> pair in _proxies.OrderBy(p => p.Key, StringComparer.Ordinal))
+        {
+            if (pair.Key == "default") continue;
+            ProxyHealthState state = _health.GetOrAdd(pair.Key, _ => new ProxyHealthState());
+            snapshots.Add(state.Snapshot(pair.Key, pair.Value.Endpoint, now));
+        }
+        return snapshots;
+    }
+
+    /// <summary>Mutable, lock-guarded health counters for one proxy route.</summary>
+    private sealed class ProxyHealthState
+    {
+        private readonly object _gate = new();
+        private int _consecutiveFailures;
+        private long _totalFailures;
+        private long _totalSuccesses;
+        private DateTimeOffset? _cooldownUntil;
+        private DateTimeOffset? _lastFailureAt;
+        private string? _lastFailureReason;
+        private DateTimeOffset? _lastSuccessAt;
+
+        /// <summary>Whether the route is still inside its failure cooldown at <paramref name="now"/>.</summary>
+        /// <param name="now">The current time.</param>
+        /// <returns><c>true</c> while the route should stay out of rotation.</returns>
+        public bool IsCoolingDown(DateTimeOffset now)
+        {
+            lock (_gate) return _cooldownUntil.HasValue && _cooldownUntil.Value > now;
+        }
+
+        /// <summary>Records a failure and starts (or extends) the cooldown.</summary>
+        /// <param name="now">The current time.</param>
+        /// <param name="reason">Secret-free failure description.</param>
+        /// <returns><c>true</c> when the route was usable before this failure.</returns>
+        public bool RecordFailure(DateTimeOffset now, string reason)
+        {
+            lock (_gate)
+            {
+                bool wasUsable = !(_cooldownUntil.HasValue && _cooldownUntil.Value > now);
+                _totalFailures++;
+                _lastFailureAt = now;
+                _lastFailureReason = reason;
+                // Requests already in flight when the route went down fail too. Only a failure on a usable
+                // route counts toward the streak, so those stragglers do not keep doubling the cooldown.
+                if (wasUsable)
+                {
+                    _consecutiveFailures++;
+                    double factor = Math.Pow(2, Math.Min(_consecutiveFailures - 1, 10));
+                    TimeSpan cooldown = TimeSpan.FromTicks((long)Math.Min(BaseCooldown.Ticks * factor, MaxCooldown.Ticks));
+                    _cooldownUntil = now + cooldown;
+                }
+                return wasUsable;
+            }
+        }
+
+        /// <summary>Records a success, ending any failure streak and cooldown.</summary>
+        /// <param name="now">The current time.</param>
+        /// <returns><c>true</c> when a failure streak was ended.</returns>
+        public bool RecordSuccess(DateTimeOffset now)
+        {
+            lock (_gate)
+            {
+                bool recovered = _consecutiveFailures > 0;
+                _consecutiveFailures = 0;
+                _cooldownUntil = null;
+                _totalSuccesses++;
+                _lastSuccessAt = now;
+                return recovered;
+            }
+        }
+
+        /// <summary>Copies the counters into an immutable snapshot.</summary>
+        /// <param name="key">The proxy key.</param>
+        /// <param name="endpoint">The credential-free host:port.</param>
+        /// <param name="now">The current time.</param>
+        /// <returns>The snapshot.</returns>
+        public ProxyHealthSnapshot Snapshot(string key, string endpoint, DateTimeOffset now)
+        {
+            lock (_gate)
+            {
+                bool coolingDown = _cooldownUntil.HasValue && _cooldownUntil.Value > now;
+                return new ProxyHealthSnapshot
+                {
+                    Key = key,
+                    Endpoint = endpoint,
+                    IsUsable = !coolingDown,
+                    CooldownUntil = coolingDown ? _cooldownUntil : null,
+                    ConsecutiveFailures = _consecutiveFailures,
+                    TotalFailures = _totalFailures,
+                    TotalSuccesses = _totalSuccesses,
+                    LastFailureAt = _lastFailureAt,
+                    LastFailureReason = _lastFailureReason,
+                    LastSuccessAt = _lastSuccessAt,
+                };
+            }
+        }
+    }
 
     /// <summary>
     /// Gets a proxy by key. Returns the "default" (no proxy) entry when key is null/empty or equals "default".
